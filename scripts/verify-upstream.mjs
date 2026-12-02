@@ -1,14 +1,14 @@
 // 上游一致性校验：随时可跑，不需要 git、不修改任何文件。
 // 用法：node scripts/verify-upstream.mjs
 import {createHash} from 'node:crypto';
-import {readFileSync,existsSync} from 'node:fs';
+import {readFileSync,existsSync,readdirSync} from 'node:fs';
 import {resolve,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const root=resolve(fileURLToPath(new URL('..',import.meta.url)));
 const lock=JSON.parse(readFileSync(join(root,'upstream-lock.json'),'utf8'));
 const excludes=new Set(JSON.parse(readFileSync(join(root,'downstream-excludes.json'),'utf8')).exclude);
-const patches=new Set(['extension/poster.js','extension/api.js','extension/alerts.js','extension/background.js','extension/popup.html','extension/popup.css','extension/popup.js','extension/offscreen.js']);
+const patches=new Set(readdirSync(join(root,'patches')).filter(f=>!f.startsWith('.')).map(f=>'extension/'+f)); // 以目录为准
 // manifest 与图标是明确的下游覆盖，不参与上游一致性比对
 const overrides=new Set(['extension/manifest.json','test/v440.test.mjs']); // 下游改过的测试：退避阶梯 15/30/60
 const sha=file=>createHash('sha256').update(readFileSync(file)).digest('hex');
