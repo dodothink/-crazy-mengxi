@@ -63,6 +63,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === 'ARCHIVE_BINARY') { const bin = atob(msg.b64); const bytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i); return self.ArchiveFolder.writeBinary(f.dir, msg.path, bytes); }
     if (msg.type === 'ARCHIVE_KNOWN') return { ok: true, known: await self.ArchiveFolder.knownFloors(f.dir, msg.tids) };
     return { ok: true, count: await self.ArchiveFolder.buildIndex(f.dir, msg.watch) };
-  })().then(sendResponse, (e) => sendResponse({ ok: false, error: String(e.message || e) }));
+  })().then(sendResponse, (e) => sendResponse({ ok: false, error: String(e.message || e),
+    // 按设计被闸门挡下 ≠ 真失败：把标志带回去，调用方据此不重试、不报红
+    agentOwned: !!(e && e.agentOwned), batchMode: !!(e && e.batchMode) }));
   return true;
 });
