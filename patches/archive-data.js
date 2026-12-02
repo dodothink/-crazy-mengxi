@@ -267,12 +267,19 @@
   // 批次模式：Agent 持有 _data 写租约时，扩展的任何写入路径都必须让路。
   // 直接抛可恢复错误，调用方保留失败状态、切回后自动补报。
   async function agentOwnsData(dir){
-    try{
-      const w=await readJson(dir,'writer.json');
-      if(!w||w.owner!=='agent-batch')return false;
-      const ttl=Number(w.ttlMs||120000);
-      return Date.now()-Number(w.at||0)<ttl;
-    }catch(e){return false;}
+    // 租约在 <存档>/_data/writer.json；调用方传进来的可能是存档根，也要看一层
+    const dirs=[dir];
+    try{dirs.push(await sub(dir, DATA));}catch(e){}
+    for(const d of dirs){
+      try{
+        const w=await readJson(d,'writer.json');
+        if(w&&w.owner==='agent-batch'){
+          const ttl=Number(w.ttlMs||120000);
+          if(Date.now()-Number(w.at||0)<ttl)return true;
+        }
+      }catch(e){/* 读不到就继续 */}
+    }
+    return false;
   }
   async function assertNotAgentOwned(dir){
     if(await agentOwnsData(dir)){const e=new Error('机读归档当前由 Agent 写入，扩展暂停写 _data');e.agentOwned=true;throw e;}
