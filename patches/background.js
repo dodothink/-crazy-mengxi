@@ -568,51 +568,54 @@ async function folderWrite(rec, capture, opts) {
   return r.fileName;
 }
 
-// 阶段一：采集结果进小批次，由 Agent 合并。开关关闭时完全走原来的整库写入。
-let batchBuf = [];
-// 内容指纹：写成功但回执丢失时会重试同一批，批次号必须由内容决定，否则会重复入档
-function batchFingerprint(threads) {
+// 阶段一：采集结果持久入队（先落盘，再标记已导出）。
+// MV3 service worker 随时会被回收，所以不留内存缓冲：一次采集写一个批次文件。
+const BATCH_MAX_PENDING = 2000;
+function threadBatchId(entry) {
   let h = 0x811c9dc5;
   const feed = (str) => { for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = (h * 0x01000193) >>> 0; } };
-  for (const t of threads) {
-    const last = (t.floors || []).reduce((m, f) => Math.max(m, Number(f.floor) || 0), 0);
-    feed(`${t.tid}|${t.mdSha256 || ''}|${t.floors ? t.floors.length : 0}|${last}|${t.capturedAt || ''}`);
-  }
-  return h.toString(36).padStart(7, '0');
+  const last = (entry.floors || []).reduce((m, f) => Math.max(m, Number(f.floor) || 0), 0);
+  feed(`${entry.tid}|${entry.mdSha256 || ''}|${entry.floors ? entry.floors.length : 0}|${last}|${entry.capturedAt || ''}`);
+  return 'b' + h.toString(36).padStart(7, '0');
 }
-const BATCH_BUF_MAX = 500;
-async function flushBatch() {
-  if (!batchBuf.length) return;
-  const threads = batchBuf.splice(0);
-  const batch = { batchId: 'b' + batchFingerprint(threads), sourceId: 'edge-collector',
-    createdAt: Date.now(), threads };
+async function batchStats() {
   try {
     await ensureOffscreen();
-    const r = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'BATCH_WRITE',
-      name: `_batches/pending/${batch.batchId}.json`, text: JSON.stringify(batch) });
-    if (!r || !r.ok) throw new Error((r && r.error) || '批次写入失败');
-    await set('lastBatch', { id: batch.batchId, at: Date.now(), threads: batch.threads.length });
-  } catch (e) {
-    batchBuf.unshift(...batch.threads);           // 写失败：放回缓冲，下次再试
-    await set('lastBatchError', { at: Date.now(), error: String(e.message || e) });
-    throw e;
-  }
+    const st = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'BATCH_STATS' });
+    return st && st.ok ? st : { ok: false };
+  } catch (e) { return { ok: false }; }
 }
-async function enqueueBatch(rec, capture, fileName) {
-  if (batchBuf.length >= BATCH_BUF_MAX) {
-    await set('lastBatchError', { at: Date.now(), error: `批次缓冲已满 ${BATCH_BUF_MAX} 条，暂停入队` });
-    throw new Error(`批次缓冲已满（${BATCH_BUF_MAX}），等 Agent 恢复后自动清空`);
+async function enqueueThread(entry) {
+  const batchId = threadBatchId(entry);
+  const st = await batchStats();
+  if (st.ok && (st.pending || 0) >= BATCH_MAX_PENDING) {
+    const err = { at: Date.now(), error: `磁盘积压已达 ${BATCH_MAX_PENDING} 批，暂停投递` };
+    await set('lastBatchError', err);
+    throw new Error(err.error);
   }
+  await ensureOffscreen();
+  const r = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'BATCH_WRITE',
+    name: `_batches/pending/${batchId}.json`,
+    text: JSON.stringify({ batchId, sourceId: 'edge-collector', createdAt: entry.capturedAt || Date.now(), threads: [entry] }) });
+  if (!r || !r.ok) {
+    const err = { at: Date.now(), error: String((r && r.error) || '批次写入失败') };
+    await set('lastBatchError', err);
+    throw new Error(err.error);
+  }
+  await chrome.storage.local.remove('lastBatchError');
+  await set('lastBatch', { id: batchId, at: Date.now(), threads: 1 });   // 落盘之后才算已导出
+  return batchId;
+}
+function batchEntry(rec, capture, fileName) {
   const t = rec.thread || {};
-  batchBuf.push({ tid: String(t.tid), fid: String(t.fid || ''), title: t.title || '', url: t.url || '',
+  return { tid: String(t.tid), fid: String(t.fid || ''), title: t.title || '', url: t.url || '',
     floors: rec.floors || [], mdFile: fileName || null, mdSha256: t.mdSha256 || null,
     capturedAt: t.capturedAt || null, complete: !(capture && capture.complete === false),
     capture: capture || null,
     fields: { board: t.board, category: t.category, author: t.author, authorKnown: t.authorKnown,
       createdAt: t.createdAt, createdAtPrecision: t.createdAtPrecision, timezone: t.timezone,
       lastFloorAt: t.lastFloorAt, views: t.views, replies: t.replies, editedFloors: t.editedFloors,
-      hiddenFloors: t.hiddenFloors, foldedFloors: t.foldedFloors } });
-  if (batchBuf.length >= 20) await flushBatch();
+      hiddenFloors: t.hiddenFloors, foldedFloors: t.foldedFloors } };
 }
 
 async function autoExport(rec, capture) {
@@ -622,11 +625,16 @@ async function autoExport(rec, capture) {
   if (useFolder) {
     try {
       const batchMode = await get('batchMode', false);
-      // 批次模式：只写 Markdown，机读归档交给 Agent（单一写入方）
-      fileName = await folderWrite(rec, capture, { noArchive: batchMode });
+      if (batchMode) {
+        // 先落盘入队；失败就不写 Markdown，宁可报错也不产生「已导出但没入队」的帖子
+        const name = MD.fileNameFor(rec.thread, rec.floors);
+        await enqueueThread(batchEntry(rec, capture, name));
+        fileName = await folderWrite(rec, capture, { noArchive: true });
+      } else {
+        fileName = await folderWrite(rec, capture);
+      }
       await set('folderAuthNeeded', false);
       await chrome.storage.local.remove('lastExportError');
-      if (batchMode) await enqueueBatch(rec, capture, fileName);
     } catch (e) {
       if (e.needPermission) {
         await set('folderAuthNeeded', true);
@@ -1264,14 +1272,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       try {
         if (msg.type === 'BATCH_MODE_SET') await set('batchMode', !!msg.value);
-        if (msg.type === 'BATCH_FLUSH') { try { await flushBatch(); } catch (e) { /* 保持在缓冲里 */ } }
+        // 没有内存缓冲：每次采集已直接落盘，这里只是刷新状态
         let pending = 0, agentReady = false;
         try {
           await ensureOffscreen();
           const st = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'BATCH_STATS' });
           if (st && st.ok) { pending = st.pending || 0; agentReady = !!st.agentReady; }
         } catch (e) { /* 文件夹未授权时读不到，按 0 显示 */ }
-        sendResponse({ batchMode: await get('batchMode', false), buffered: batchBuf.length,
+        sendResponse({ batchMode: await get('batchMode', false), buffered: 0,
           pending, lastBatch: await get('lastBatch', null), lastError: await get('lastBatchError', null),
           agentReady });
       } catch (e) { sendResponse({ error: String(e.message || e) }); }
@@ -1359,7 +1367,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       runJob().catch(e => Safety.event('collect_error', { error: e.message }));
       sendResponse({ ok: true, title: job.title || job.tid });
     } else if (msg.type === 'STOP') {
-      if (await get('batchMode', false)) { try { await flushBatch(); } catch (e) { /* 留缓冲 */ } }
       const job = await get('job', null);
       if (job) await Safety.update('job', current => current ? {...current,state:'stopped'} : current, null);
       // 4.2.2：以前这里会顺手把整个待采集队列清空（曾一次丢掉 1558 个帖子）。

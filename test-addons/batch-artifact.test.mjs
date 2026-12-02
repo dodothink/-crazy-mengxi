@@ -35,10 +35,37 @@ test('shipped archive-folder skips _data publish when noArchive is set', (t) => 
 test('shipped background passes noArchive in batch mode and gates enqueue', (t) => {
   if (!need(t)) return;
   const src = read('background.js');
-  assert.match(src, /folderWrite\(rec, capture, \{ noArchive: batchMode \}\)/);
-  assert.match(src, /if \(batchMode\) await enqueueBatch/);
-  assert.match(src, /BATCH_BUF_MAX/, '缓冲必须有上限');
-  assert.match(src, /batchFingerprint/, '批次号必须由内容决定');
+  assert.match(src, /folderWrite\(rec, capture, \{ noArchive: true \}\)/);
+  assert.match(src, /await enqueueThread\(batchEntry\(/);
+  assert.match(src, /BATCH_MAX_PENDING/, '限流看磁盘积压');
+  assert.match(src, /threadBatchId/, '批次号必须由内容决定');
+});
+
+test('shipped background persists each thread before marking exported (no RAM buffer)', (t) => {
+  if (!need(t)) return;
+  const src = read('background.js');
+  assert.ok(!/batchBuf/.test(src), '不能再用内存缓冲：MV3 worker 退出会丢投递');
+  assert.match(src, /BATCH_MAX_PENDING/, '限流要看磁盘积压');
+  // 顺序：入队 → 写 Markdown → 标记导出
+  const enqueueAt = src.indexOf('await enqueueThread(batchEntry(');
+  const folderAt = src.indexOf('await folderWrite(rec, capture, { noArchive: true })');
+  assert.ok(enqueueAt > 0 && folderAt > enqueueAt, '必须先持久入队再写 Markdown');
+  // 「已导出」必须晚于批次真正写盘
+  const writeAt = src.indexOf("type: 'BATCH_WRITE'");
+  const markAt = src.indexOf("await set('lastBatch'");
+  assert.ok(writeAt > 0 && markAt > writeAt, '批次落盘成功后才标记已导出');
+});
+
+test('thread batch id is content-stable across reloads (lost ack keeps one id)', (t) => {
+  if (!need(t)) return;
+  const src = read('background.js');
+  const m = /function threadBatchId\(entry\) \{[\s\S]*?\n\}/.exec(src);
+  assert.ok(m, '找不到 threadBatchId');
+  const make = () => { const ctx = {}; vm.runInContext(m[0] + '; this.f=threadBatchId;', vm.createContext(ctx)); return ctx.f; };
+  const a = make(), b = make();                       // 模拟 worker 重启
+  const e = { tid: '1', floors: [{ floor: 1, text: 'x' }], capturedAt: 1000 };
+  assert.equal(a(e), b(e), '同一内容换进程后批次号必须一致');
+  assert.notEqual(a(e), a({ ...e, capturedAt: 2000 }), '内容变了批次号要变');
 });
 
 test('shipped addons/batch-writer agrees on batch shape', (t) => {
