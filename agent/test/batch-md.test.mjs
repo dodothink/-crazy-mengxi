@@ -53,15 +53,15 @@ test('markdown checksum is recomputed from disk, mismatch corrected',async()=>{
   }finally{rmSync(d,{recursive:true,force:true});}
 });
 
-test('batch without capturedAt still merges in order (no timestamp reconcile)',async()=>{
+test('without any timestamp the stored body is kept (conservative, matches D1-4/D1-5)',async()=>{
   const d=fresh();
   try{
     const m=createMerger(d,{sourceId:'src'});
     await m.applyBatch({batchId:'a',createdAt:1,threads:[T(1,[{floor:1,text:'甲'}])]});   // 无 capturedAt
     await m.applyBatch({batchId:'b',createdAt:2,threads:[T(1,[{floor:1,text:'乙'}])]});   // 无 capturedAt
     const rec=JSON.parse(readFileSync(join(d,'_data','threads','1.json'),'utf8'));
-    assert.equal(rec.floors[0].text,'乙','无时间戳时按到货顺序覆盖');
-    assert.equal(rec.floors[0].history.at(-1).text,'甲');
+    assert.equal(rec.floors[0].text,'甲','时间未知时保留存档正文，避免旧批次顶掉新正文');
+    assert.equal((rec.floors[0].history||[]).length,0);
   }finally{rmSync(d,{recursive:true,force:true});}
 });
 

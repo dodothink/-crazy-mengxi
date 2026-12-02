@@ -44,7 +44,14 @@ const ensureDir=async(p)=>mkdir(p,{recursive:true});
 
 // 楼层合并：按楼号去重；正文变化时把旧版本推进 history。
 // 冲突按 capturedAt 判定：来件更旧则保留存档正文（P3），只在缺楼时补。
-export function mergeFloors(existing,incoming){
+const tsOf=(f,fallback)=>{
+  const v=f&&f.capturedAt;
+  if(typeof v==='number'&&Number.isFinite(v))return v;
+  if(typeof v==='string'&&v){const t=Date.parse(v.replace(' ','T'));if(Number.isFinite(t))return t;}
+  const n=Number(fallback);return Number.isFinite(n)?n:0;      // 都定不了时用批次时间兜底
+};
+
+export function mergeFloors(existing,incoming,{batchAt=0,storedBatchAt=0}={}){
   const by=new Map();
   for(const f of existing||[])by.set(String(f.floor),{...f});
   let fresh=0,edited=0,stale=0;
@@ -52,10 +59,12 @@ export function mergeFloors(existing,incoming){
     const key=String(f.floor);
     const old=by.get(key);
     if(!old){by.set(key,{...f,capturedAt:f.capturedAt||Date.now()});fresh++;continue;}
-    const inAt=Number(f.capturedAt)||0, oldAt=Number(old.capturedAt)||0;
+    // 真实采集记录里楼层的 capturedAt 常为空，此时用批次时间兜底，否则陈旧保护失效
+    const inAt=tsOf(f,batchAt), oldAt=tsOf(old,storedBatchAt);
     const sameText=String(old.text||'')===String(f.text||'');
     if(sameText){if(Array.isArray(old.history)&&!Array.isArray(f.history))by.set(key,{...f,history:old.history});continue;}
-    if(inAt&&oldAt&&inAt<oldAt){stale++;continue;}          // 晚到的旧批次：不覆盖
+    // 只有「双方都有时间戳且来件不旧」才覆盖；存档侧时间未知时保守保留（换写方那一刻尤其重要）
+    if(oldAt===0||inAt<oldAt){stale++;continue;}
     const history=Array.isArray(old.history)?old.history.slice():[];
     history.push({text:old.text||'',capturedAt:old.capturedAt||null,editedAt:old.editedAt||null});
     by.set(key,{...old,...f,history});
@@ -100,12 +109,21 @@ export async function acquireWriter(archiveRoot,{owner='agent',ttlMs=120000,pid=
   await ensureDir(dataDir);
   const cur=await readJsonStrict(path,{missing:null});   // 严格：损坏的租约也不能当作没租约
   const now=Date.now();
-  if(cur&&cur.owner!==owner&&Number(cur.at)+Number(cur.ttlMs||ttlMs)>now){
-    throw new Error(`_data 已被 ${cur.owner} 占用（${new Date(Number(cur.at)).toISOString()}），拒绝成为第二个写入方`);
+  const holderAlive=(()=>{
+    if(!cur)return false;
+    const p=Number(cur.pid);
+    if(!Number.isFinite(p)||p<=0)return Number(cur.at)+Number(cur.ttlMs||ttlMs)>now;  // 没记 pid（扩展写的）只看租期
+    try{process.kill(p,0);return true;}catch(e){return false;}
+  })();
+  const held=cur&&holderAlive&&Number(cur.at)+Number(cur.ttlMs||ttlMs)>now;
+  const mine=cur&&cur.owner===owner&&Number(cur.pid)===Number(pid);
+  if(held&&!mine){
+    throw new Error(`_data 已被 ${cur.owner}（pid ${cur.pid}）占用，拒绝成为第二个写入方`);
   }
-  const lease={owner,pid,at:now,ttlMs};
-  await writeAtomic(path,JSON.stringify(lease));
-  return {path,lease,async release(){try{await unlink(path);}catch(e){}}};
+  const write=()=>writeAtomic(path,JSON.stringify({owner,pid,at:Date.now(),ttlMs}));
+  await write();
+  return {path,lease:{owner,pid,ttlMs},async touch(){try{await write();}catch(e){}},
+    async release(){try{await unlink(path);}catch(e){}}};
 }
 
 export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
@@ -180,51 +198,70 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
     }catch(e){return {maxSeq:Number.MAX_SAFE_INTEGER,lastName:names[names.length-1]};}  // 尾读失败按需全量
   }
 
+  // 崩溃对账：journal 先行写、逐帖 JSON 先行写都可能领先于清单。
+  // 以磁盘为准重建缺失条目，并补上校验值/完整性，最后落盘（否则内存修好、文件还是旧的）。
   async function reconcile(manifest){
     let maxSeq=Number(manifest.seq)||0;
-    if(!manifest.journal?.files?.length){
-      const tail=await journalTailSeq();
-      if(tail.maxSeq<=Number(manifest.seq)&&!manifest.journal?.files?.length)return;  // 无 journal，无需对账
-    }
-    if(manifest.journal?.files?.length){
-      const tail=await journalTailSeq();
-      if(tail.maxSeq<=Number(manifest.seq))return;   // 正常情况：不扫全量
-    }
-    const pendingTids=new Set();
-    let files=manifest.journal?.files||[];
+    const tail=await journalTailSeq();
+    if(tail.maxSeq>maxSeq)maxSeq=tail.maxSeq;
+
+    let names=[];
+    try{names=(await readdir(threadsDir)).filter(n=>n.endsWith('.json'));}catch(e){names=[];}
+    const known=Object.keys(manifest.threads||{}).length;
+    const stale=names.length>known||maxSeq>Number(manifest.seq);
+    if(!stale)return false;
+
+    // journal 里每帖的最新 seq / md 信息（tail 之后的部分也要）
+    const journalInfo=new Map();
     try{
-      const onDisk=(await readdir(journalDir)).filter(n=>n.endsWith('.jsonl')).sort();
-      const known=new Set(files.map(f=>f.name));
-      for(const n of onDisk)if(!known.has(n))files=[...files,{name:n,firstSeq:0}];
-    }catch(e){}
-    for(const f of files){
-      let txt='';
-      try{txt=await readFile(join(journalDir,f.name),'utf8');}catch(e){continue;}
-      for(const line of txt.split('\n')){
-        if(!line)continue;
-        let e;try{e=JSON.parse(line);}catch(x){continue;}
-        if(Number(e.seq)>maxSeq)maxSeq=Number(e.seq);
-        if(e.type==='thread'&&Number(e.seq)>(Number(manifest.threads?.[e.tid]?.seq)||0))pendingTids.add(String(e.tid));
+      for(const f of (await readdir(journalDir)).filter(n=>n.endsWith('.jsonl')).sort()){
+        const txt=await readFile(join(journalDir,f),'utf8');
+        for(const line of txt.split('\n')){
+          if(!line)continue;
+          let e;try{e=JSON.parse(line);}catch(x){continue;}
+          if(Number(e.seq)>maxSeq)maxSeq=Number(e.seq);
+          if(e.type==='thread')journalInfo.set(String(e.tid),e);
+        }
       }
-    }
-    if(maxSeq>Number(manifest.seq))manifest.seq=maxSeq;
-    for(const tid of pendingTids){
+    }catch(e){}
+
+    let repaired=0;
+    for(const n of names){
+      const tid=n.replace(/\.json$/,'');
       if(!TID_RE.test(tid))continue;
-      let rec;
-      try{rec=await readJsonStrict(join(threadsDir,tid+'.json'));}catch(e){continue;}  // 读不到就留给下次
-      // 对账时同样以磁盘为准：Markdown 可能在这之后被删掉
+      const prev=manifest.threads[tid];
+      const info=journalInfo.get(tid);
+      const prevSeq=Number(prev?.seq)||0;
+      if(prev&&(!info||Number(info.seq)<=prevSeq))continue;      // 清单已是最新
+      let txt=null,rec=null;
+      try{txt=await readFile(join(threadsDir,n),'utf8');rec=JSON.parse(txt);}
+      catch(e){continue;}                                        // 读不了就留给下次
+      if(!rec||rec.format&&rec.format!=='my0511-archive-data')continue;
+
       let mf=rec.mdFile??null, ms=rec.mdSha256??null;
       if(mf){
-        try{ ms=sha(await readFile(join(archiveRoot,mf))); }
-        catch(e){ if(e.code==='ENOENT'){ mf=null; ms=null; } }
+        try{ms=sha(await readFile(join(archiveRoot,mf)));}
+        catch(e){if(e.code==='ENOENT'){mf=null;ms=null;}}
       }
-      const prev=manifest.threads[tid]||{};
-      manifest.threads[tid]={...prev,revision:rec.revision,seq:Math.max(prev.seq||0,manifest.seq),
-        jsonFile:`threads/${tid}.json`,capturedAt:rec.capturedAt,writtenAt:rec.writtenAt,
-        floorCount:rec.floorCount,maxFloor:rec.floors?.length?rec.floors[rec.floors.length-1].floor:0,
-        complete:true,capture:prev.capture||null,lastFailure:null,
-        mdFile:mf,mdSha256:ms};   // 不回落旧值，避免复活已删的 Markdown
+      const p=prev||{};
+      manifest.threads[tid]={...p,revision:rec.revision??p.revision??1,seq:Number(info?.seq)||maxSeq,
+        jsonFile:`threads/${tid}.json`,jsonSha256:sha(Buffer.from(txt)),
+        capturedAt:rec.capturedAt??p.capturedAt??null,writtenAt:rec.writtenAt??p.writtenAt??null,
+        floorCount:rec.floorCount??rec.floors?.length??0,
+        maxFloor:rec.floors?.length?rec.floors[rec.floors.length-1].floor:(p.maxFloor??0),
+        complete:rec.complete!==false,capture:rec.capture??p.capture??null,lastFailure:null,
+        mdFile:mf,mdSha256:ms};
+      repaired++;
     }
+    if(maxSeq>Number(manifest.seq))manifest.seq=maxSeq;
+    if(repaired||maxSeq>Number(manifest.seq)){
+      manifest.updatedAt=nowISO();
+      await ensureDir(dataDir);
+      await writeAtomic(manifestPath,JSON.stringify(manifest));   // 对账结果必须落盘
+      cache={stamp:await stamp(manifestPath),manifest};
+    }
+    if(repaired)logger('reconcile',{repaired});
+    return repaired>0;
   }
 
   async function appendLine(path,line){
@@ -254,7 +291,9 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
     const marks=Array.isArray(existing?.batchMarks)?existing.batchMarks:[];
     if(marks.includes(batch.batchId))return {tid,skipped:true};
 
-    const {floors,fresh,edited,stale}=mergeFloors(existing?.floors,thread.floors);
+    const batchAt=Number(batch.createdAt)||0;
+    const {floors,fresh,edited,stale}=mergeFloors(existing?.floors,thread.floors,
+      {batchAt,storedBatchAt:Number(existing?.lastBatchAt)||Date.parse(existing?.capturedAt)||0});
     const revision=(Number(existing?.revision)||0)+1;
     const seq=++manifest.seq;
     const record={
@@ -264,6 +303,7 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
       url:normalizeUrl(thread),revision,writtenAt:nowISO(),
       capturedAt:thread.capturedAt||existing?.capturedAt||nowISO(),
       floorCount:floors.length,floors,
+      lastBatchAt:Math.max(batchAt,Number(existing?.lastBatchAt)||0),
       batchMarks:[...marks,batch.batchId].slice(-50)
     };
     // 入队先于 Markdown 写入：Markdown 可能没写成功，校验值也可能对不上。
@@ -337,7 +377,13 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
     // 边界④：manifest 落盘（提交点，沿用既有语义）
     manifest.updatedAt=nowISO();
     if(batch.sourceId&&!manifest.sourceId)manifest.sourceId=batch.sourceId;
-    manifest.coverage=batch.threads.every(t=>t.complete!==false)?(manifest.coverage==='full'?'full':'partial'):'partial';
+    // coverage 表示「整份存档是否被完整扫过」，不是「每条都完整」。
+    // 已经 full 的存档不能被增量采集降级；未 full 的可以因数据齐全而升上去。
+    if(manifest.coverage!=='full'){
+      const entries=Object.values(manifest.threads);
+      if(entries.length&&entries.every(e=>e.complete!==false))manifest.coverage='full';
+      else manifest.coverage='partial';
+    }
     const text=JSON.stringify(manifest);
     await ensureDir(dataDir);
     await writeAtomic(manifestPath,text);

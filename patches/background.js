@@ -585,12 +585,25 @@ function canonicalBatchContent(entry) {
   const f = entry.floors || [];
   const floors = f.map((x) => ({
     floor: Number(x.floor) || 0,
+    floorId: x.floorId ?? null,
     author: x.author || null,
     time: x.time || null,
+    timePrecision: x.timePrecision || null,
+    region: x.region || null,
+    device: x.device || null,
     text: String(x.text == null ? '' : x.text),
+    quote: x.quote || null,
     hidden: !!x.hidden,
+    hiddenSince: x.hiddenSince ?? null,
     fingerprint: x.fingerprint || null,
-    history: Array.isArray(x.history) ? x.history.map((h) => String(h.text == null ? '' : h.text)) : null,
+    firstCapturedAt: x.firstCapturedAt ?? x.capturedAt ?? null,
+    capturedAt: x.capturedAt ?? null,
+    edited: !!x.edited,
+    images: Array.isArray(x.images) ? x.images : null,
+    latestNote: x.latestNote ?? null,
+    history: Array.isArray(x.history)
+      ? x.history.map((h) => ({ text: String(h.text == null ? '' : h.text), capturedAt: h.capturedAt ?? null, editedAt: h.editedAt ?? null }))
+      : null,
   }));
   const fields = entry.fields || {};
   const keep = ['board', 'category', 'author', 'authorKnown', 'createdAt', 'createdAtPrecision',

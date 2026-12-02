@@ -14,9 +14,9 @@ const batch=(id,threads,at=1000)=>({batchId:id,sourceId:'src-1',createdAt:at,thr
 const thread=(tid,floors)=>({tid:String(tid),fid:'152',title:'帖'+tid,url:'https://bbs.my0511.com/f152b-t'+tid+'z',floors});
 
 test('floors merge by number and keep edit history',()=>{
-  const r1=mergeFloors([], [{floor:1,text:'a'},{floor:2,text:'b'}]);
+  const r1=mergeFloors([], [{floor:1,text:'a',capturedAt:100},{floor:2,text:'b',capturedAt:100}]);
   assert.equal(r1.fresh,2);assert.equal(r1.floors.length,2);
-  const r2=mergeFloors(r1.floors,[{floor:2,text:'b2'},{floor:3,text:'c'}]);
+  const r2=mergeFloors(r1.floors,[{floor:2,text:'b2',capturedAt:200},{floor:3,text:'c',capturedAt:200}]);
   assert.equal(r2.fresh,1);assert.equal(r2.edited,1);
   assert.equal(r2.floors.find(f=>f.floor===2).history[0].text,'b','旧正文进 history');
   assert.deepEqual(r2.floors.map(f=>f.floor),[1,2,3]);

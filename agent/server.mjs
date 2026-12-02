@@ -243,13 +243,13 @@ let leaseOk=false, lease=null, inflight=null;
 // 单写者：租约拿到之前绝不 drain，避免与扩展同时改清单
 const leaseReady=(async()=>{
   if(!batchOn)return false;
-  try{ lease=await acquireWriter(archiveDirectory,{owner:'agent-batch'}); leaseOk=true; console.log('[batch] 已取得 _data 写租约'); }
+  try{ lease=await acquireWriter(archiveDirectory,{owner:'agent-batch',ttlMs:30000}); leaseOk=true; console.log('[batch] 已取得 _data 写租约'); }
   catch(e){ batchOn=false; console.log('[batch] 未取得写租约，批次消费未启用：'+String(e.message||e)); }
   return leaseOk;
 })();
 function runDrain(){
   if(!batchOn||!leaseOk||inflight)return;
-  inflight=batchMerger.drain().catch(()=>{}).finally(()=>{inflight=null;});
+  inflight=batchMerger.drain().catch(()=>{}).finally(async()=>{inflight=null;if(lease)await lease.touch();});
 }
 const batchTimer=setInterval(runDrain,15000);
 leaseReady.then(()=>runDrain());
