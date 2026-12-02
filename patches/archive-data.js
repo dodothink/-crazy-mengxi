@@ -281,8 +281,19 @@
     }
     return false;
   }
+  // 批次模式开关（本地设置）。Agent 离线时也要拦，所以不能只看租约。
+  async function batchModeOn(){
+    try{
+      const o=await chrome.storage.local.get('batchMode');
+      return !!(o&&o.batchMode);
+    }catch(e){return false;}
+  }
   async function assertNotAgentOwned(dir){
-    if(await agentOwnsData(dir)){const e=new Error('机读归档当前由 Agent 写入，扩展暂停写 _data');e.agentOwned=true;throw e;}
+    const owned=await agentOwnsData(dir);
+    if(owned||await batchModeOn()){
+      const e=new Error('机读归档由 Agent 写入，扩展暂停写 _data');
+      e.agentOwned=owned; e.batchMode=true; throw e;
+    }
   }
 
   async function publish(dir, { tid, fileName, mdText, capture, floorSeqs, instanceId }) {

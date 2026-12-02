@@ -578,6 +578,7 @@ async function folderWrite(rec, capture, opts) {
 // 阶段一：采集结果持久入队（先落盘，再标记已导出）。
 // MV3 service worker 随时会被回收，所以不留内存缓冲：一次采集写一个批次文件。
 const BATCH_MAX_PENDING = 2000;
+let inflightOp = null;   // 切换模式前要排空的操作
 // 批次号＝有效批次内容的 SHA-256。必须包含正文与历史，否则「同 tid、同楼层数、
 // 同最大楼号、正文不同」会撞成同一个 ID，Agent 会把第二份当重复跳过。
 // 只取影响归档的字段，且全部来自采集记录本身（不含 Date.now），重试沿用同一 ID。
@@ -639,6 +640,11 @@ async function batchStats() {
   } catch (e) { return { ok: false }; }
 }
 async function enqueueThread(entry) {
+  const run = enqueueThreadInner(entry);
+  inflightOp = run;
+  try { return await run; } finally { if (inflightOp === run) inflightOp = null; }
+}
+async function enqueueThreadInner(entry) {
   const batchId = await threadBatchId(entry);
   const st = await batchStats();
   if (st.ok && (st.pending || 0) >= BATCH_MAX_PENDING) {
@@ -1324,7 +1330,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'BATCH_STATE' || msg.type === 'BATCH_MODE_SET' || msg.type === 'BATCH_FLUSH') {
     (async () => {
       try {
-        if (msg.type === 'BATCH_MODE_SET') await set('batchMode', !!msg.value);
+        if (msg.type === 'BATCH_MODE_SET') {
+          // 切换必须排空在途操作：等当前这帖的入队/写盘结束再改模式
+          while (inflightOp) { try { await inflightOp; } catch (e) { break; } }
+          const next = !!msg.value;
+          if (!next) {
+            // 关掉批次模式：把离线期间暂存的失败补报回去
+            const pending = await get('pendingFailures', []);
+            if (pending.length) { await set('pendingFailures', []); set('pendingFailuresLeft', pending.length); }
+          }
+          await set('batchMode', next);
+        }
         // 没有内存缓冲：每次采集已直接落盘，这里只是刷新状态
         let pending = 0, agentReady = false;
         try {
