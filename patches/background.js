@@ -593,13 +593,17 @@ function canonicalBatchContent(entry) {
     history: Array.isArray(x.history) ? x.history.map((h) => String(h.text == null ? '' : h.text)) : null,
   }));
   const fields = entry.fields || {};
-  const keep = ['board', 'category', 'author', 'createdAt', 'views', 'replies', 'editedFloors', 'hiddenFloors', 'foldedFloors'];
+  const keep = ['board', 'category', 'author', 'authorKnown', 'createdAt', 'createdAtPrecision',
+    'timezone', 'lastFloorAt', 'views', 'replies', 'editedFloors', 'hiddenFloors', 'foldedFloors'];
   const picked = {};
   for (const k of keep) if (fields[k] !== undefined && fields[k] !== null) picked[k] = fields[k];
+  // complete 与 capture 决定归档里这条记录是「增量」还是「完整」，属于持久化语义，
+  // 漏掉就会出现「同一批正文从增量变完整」被当成重复投递跳过。
+  const folded = entry.foldedFloors || (entry.fields && entry.fields.foldedFloors) || null;
   return stable({
     tid: String(entry.tid), fid: String(entry.fid || ''), title: entry.title || '',
-    url: entry.url || '', floors, fields: picked,
-    foldedFloors: entry.foldedFloors || (entry.fields && entry.fields.foldedFloors) || null,
+    url: entry.url || '', floors, fields: picked, foldedFloors: folded,
+    complete: entry.complete !== false, capture: entry.capture || null,
   });
 }
 async function threadBatchId(entry) {

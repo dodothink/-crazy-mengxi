@@ -61,3 +61,14 @@ test('history and archive-affecting fields participate in the id',async(t)=>{
   assert.notEqual(await id(base),await id(entry([{floor:1,text:'甲',history:[{text:'旧甲'}]}])),'历史影响归档');
   assert.notEqual(await id(base),await id({...base,fields:{...base.fields,views:11}}));
 });
+
+test('completeness change with identical body yields a new id', async (t) => {
+  if (!dist) return t.skip('没有装配产物');
+  const id = loadId();
+  const inc = entry([{ floor: 1, text: '甲' }], { complete: false, capture: { known: true } });
+  const full = entry([{ floor: 1, text: '甲' }], { complete: true, capture: { known: true } });
+  assert.notEqual(await id(inc), await id(full), '增量→完整必须重新入档，不能被当重投跳过');
+  const capA = entry([{ floor: 1, text: '甲' }], { capture: { known: true } });
+  const capB = entry([{ floor: 1, text: '甲' }], { capture: { known: true, floorSeqs: { 1: 9 } } });
+  assert.notEqual(await id(capA), await id(capB), 'capture 决定持久化内容，必须参与身份');
+});

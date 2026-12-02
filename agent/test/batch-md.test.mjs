@@ -64,3 +64,30 @@ test('batch without capturedAt still merges in order (no timestamp reconcile)',a
     assert.equal(rec.floors[0].history.at(-1).text,'甲');
   }finally{rmSync(d,{recursive:true,force:true});}
 });
+
+test('crash reconcile does not resurrect a markdown file that has since vanished',async()=>{
+  const d=fresh();
+  const fs=await import('node:fs');
+  try{
+    fs.writeFileSync(join(d,'t1.md'),'# 帖1\n');
+    const real=createHash('sha256').update(Buffer.from('# 帖1\n')).digest('hex');
+    fs.mkdirSync(join(d,'_data','journal'),{recursive:true});
+    fs.mkdirSync(join(d,'_data','threads'),{recursive:true});
+    fs.writeFileSync(join(d,'_data','manifest.json'),JSON.stringify({format:'my0511-archive-data',formatVersion:1,
+      sourceId:'src',seq:0,generation:1,coverage:'full',threads:{},journal:{files:[],firstSeq:0},updatedAt:'x'}));
+    fs.writeFileSync(join(d,'_data','source.json'),JSON.stringify({format:'my0511-archive-data',formatVersion:1,sourceId:'src'}));
+    fs.chmodSync(join(d,'_data'),0o555);            // 让清单写不进去，制造「journal 有、清单没有」
+    await createMerger(d,{sourceId:'src'}).applyBatch({batchId:'b1',createdAt:1,threads:[
+      T(1,[{floor:1,text:'甲'}],{mdFile:'t1.md',mdSha256:real})]}).catch(()=>{});
+    fs.chmodSync(join(d,'_data'),0o755);
+    fs.unlinkSync(join(d,'t1.md'));                 // Markdown 随后消失
+
+    const m=createMerger(d,{sourceId:'src'});       // 重启触发对账
+    const man=await m._loadManifest();
+    assert.equal(man.threads['1'].mdFile,null,'对账不能复活已删的 Markdown');
+    assert.equal(man.threads['1'].mdSha256,null);
+    await m.applyBatch({batchId:'b2',createdAt:2,threads:[T(1,[{floor:2,text:'乙'}])]});
+    const man2=JSON.parse(fs.readFileSync(join(d,'_data','manifest.json'),'utf8'));
+    assert.equal(man2.threads['1'].mdFile,null,'后续合并也不能把旧引用带回来');
+  }finally{rmSync(d,{recursive:true,force:true});}
+});

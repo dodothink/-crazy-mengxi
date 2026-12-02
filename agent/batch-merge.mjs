@@ -212,12 +212,18 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
       if(!TID_RE.test(tid))continue;
       let rec;
       try{rec=await readJsonStrict(join(threadsDir,tid+'.json'));}catch(e){continue;}  // 读不到就留给下次
+      // 对账时同样以磁盘为准：Markdown 可能在这之后被删掉
+      let mf=rec.mdFile??null, ms=rec.mdSha256??null;
+      if(mf){
+        try{ ms=sha(await readFile(join(archiveRoot,mf))); }
+        catch(e){ if(e.code==='ENOENT'){ mf=null; ms=null; } }
+      }
       const prev=manifest.threads[tid]||{};
       manifest.threads[tid]={...prev,revision:rec.revision,seq:Math.max(prev.seq||0,manifest.seq),
         jsonFile:`threads/${tid}.json`,capturedAt:rec.capturedAt,writtenAt:rec.writtenAt,
         floorCount:rec.floorCount,maxFloor:rec.floors?.length?rec.floors[rec.floors.length-1].floor:0,
         complete:true,capture:prev.capture||null,lastFailure:null,
-        mdFile:rec.mdFile||prev.mdFile||null,mdSha256:rec.mdSha256||prev.mdSha256||null};
+        mdFile:mf,mdSha256:ms};   // 不回落旧值，避免复活已删的 Markdown
     }
   }
 
@@ -278,8 +284,8 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
     await ensureDir(threadsDir);
     await writeAtomic(path,jsonText);                    // 边界①：逐帖 JSON（自带 batchId 戳）
     await journalAppend(manifest,{seq,gen:manifest.generation||1,at:record.writtenAt,type:'thread',
-      tid,revision,batchId:batch.batchId,mdFile:thread.mdFile||existing?.mdFile||null,
-      mdSha256:thread.mdSha256||existing?.mdSha256||null,jsonSha256:sha(jsonText),
+      tid,revision,batchId:batch.batchId,mdFile,mdSha256:mdSha,
+      mdState,jsonSha256:sha(jsonText),
       complete:thread.complete!==false});                 // 边界②：journal 追加
     const prevEntry=manifest.threads[tid]||{};
     manifest.threads[tid]={...prevEntry,revision,seq,mdFile,mdSha256:mdSha,
