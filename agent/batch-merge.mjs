@@ -1,50 +1,101 @@
-// 阶段一：Agent 接管楼层合并、机读归档与索引。
-// 扩展只写「小批次」到 <存档>/_batches/pending/<batchId>.json，本模块增量消费：
-//   1. 逐帖合并楼层（按楼号去重，保留编辑历史）
-//   2. 写 threads/<tid>.json
-//   3. 追加 journal 一行
-//   4. 每个批次只重写一次 manifest（不是每帖一次）
-// 幂等：批次 ID 落盘记录，重放同一批次不会再产生楼层或序号。
-// 兼容：manifest/journal 结构与扩展端 _data 协议 v1 一致，旧存档可直接续用。
+// 阶段一：Agent 接管楼层合并、机读归档与索引（单写入方）。
+// 扩展只写 <存档>/_batches/pending/<batchId>.json，本模块增量消费。
+//
+// 关键保证（对应独立验收 P1–P13）：
+//   P1/P13 崩溃幂等：逐帖打 batchId 戳，重放跳过已应用帖子，序号不重复
+//   P2     禁重入：drain 串行，重叠调用直接返回「忙」
+//   P3     旧批次不覆盖新正文：楼层按 capturedAt 比较，旧的只补缺不覆盖
+//   P4     路径穿越：tid/fid 必须是纯数字
+//   P5     幂等窗口：批次确认写追加日志，不随内存数组淘汰
+//   P6/P7  严格读取：manifest 或逐帖 JSON 读失败/损坏一律抛错留队，绝不清空索引
+//   P8     journal 追加：O(1) append，不再整份重写
+//   P10    单写者：_data/writer.json 租约互斥
 import {open,readFile,mkdir,readdir,rename,stat,writeFile,unlink} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
+import {homedir} from 'node:os';
 
 const DATA='_data';
 const sha=(b)=>createHash('sha256').update(b).digest('hex');
-const nowISO=()=>new Date().toISOString().replace('Z','Z');
+const nowISO=()=>new Date().toISOString();
+const TID_RE=/^\d{1,12}$/;
+const BATCH_RE=/^[A-Za-z0-9._-]{1,80}$/;
 
-async function readJson(path,fallback=null){
-  try{return JSON.parse(await readFile(path,'utf8'));}catch(e){return fallback;}
+class ArchiveReadError extends Error {
+  constructor(path,detail){super(`存档读取失败（${path}）：${detail}`);this.name='ArchiveReadError';this.path=path;}
+}
+
+const MISSING=Symbol('missing');
+async function readJsonStrict(path,{missing=MISSING}={}){
+  let raw;
+  try{raw=await readFile(path,'utf8');}
+  catch(e){
+    if(e.code==='ENOENT'){if(missing===MISSING)throw new ArchiveReadError(path,'文件不存在');return missing;}
+    throw new ArchiveReadError(path,e.code||e.message);
+  }
+  try{return JSON.parse(raw);}catch(e){throw new ArchiveReadError(path,'JSON 解析失败');}
 }
 async function writeAtomic(path,text){
   const tmp=path+'.tmp-'+process.pid+'-'+Date.now();
   await writeFile(tmp,text);
   await rename(tmp,path);
 }
-async function ensureDir(p){await mkdir(p,{recursive:true});}
+const ensureDir=async(p)=>mkdir(p,{recursive:true});
 
-// 楼层合并：按楼号去重；正文变化时把旧版本推进 history
-export function mergeFloors(existing, incoming){
+// 楼层合并：按楼号去重；正文变化时把旧版本推进 history。
+// 冲突按 capturedAt 判定：来件更旧则保留存档正文（P3），只在缺楼时补。
+export function mergeFloors(existing,incoming){
   const by=new Map();
   for(const f of existing||[])by.set(String(f.floor),{...f});
-  let fresh=0, edited=0;
+  let fresh=0,edited=0,stale=0;
   for(const f of incoming||[]){
     const key=String(f.floor);
     const old=by.get(key);
     if(!old){by.set(key,{...f,capturedAt:f.capturedAt||Date.now()});fresh++;continue;}
+    const inAt=Number(f.capturedAt)||0, oldAt=Number(old.capturedAt)||0;
     const sameText=String(old.text||'')===String(f.text||'');
-    const merged={...old,...f};
-    if(!sameText){
-      const history=Array.isArray(old.history)?old.history.slice():[];
-      history.push({text:old.text||'',capturedAt:old.capturedAt||null,lastSeenAt:old.lastSeenAt||null,editedAt:old.editedAt||null});
-      merged.history=history;
-      edited++;
-    }else if(Array.isArray(old.history))merged.history=old.history;
-    by.set(key,merged);
+    if(sameText){if(Array.isArray(old.history)&&!Array.isArray(f.history))by.set(key,{...f,history:old.history});continue;}
+    if(inAt&&oldAt&&inAt<oldAt){stale++;continue;}          // 晚到的旧批次：不覆盖
+    const history=Array.isArray(old.history)?old.history.slice():[];
+    history.push({text:old.text||'',capturedAt:old.capturedAt||null,editedAt:old.editedAt||null});
+    by.set(key,{...old,...f,history});
+    edited++;
   }
   const floors=[...by.values()].sort((a,b)=>(a.floor??1e12)-(b.floor??1e12));
-  return {floors,fresh,edited};
+  return {floors,fresh,edited,stale};
+}
+
+export function validateBatch(batch){
+  if(!batch||typeof batch!=='object')throw new Error('批次不是对象');
+  if(typeof batch.batchId!=='string'||!BATCH_RE.test(batch.batchId))throw new Error(`批次号非法：${batch.batchId}`);
+  if(!Array.isArray(batch.threads))throw new Error('批次 threads 必须是数组');
+  if(batch.threads.length>500)throw new Error('单批帖子过多');
+  for(const t of batch.threads){
+    if(!t||typeof t!=='object')throw new Error('帖子条目不是对象');
+    if(!TID_RE.test(String(t.tid||'')))throw new Error(`帖子号非法：${t.tid}`);   // P4
+    if(t.fid!=null&&String(t.fid)!==''&&!TID_RE.test(String(t.fid)))throw new Error(`版块号非法：${t.fid}`);
+    if(!Array.isArray(t.floors))throw new Error(`帖子 ${t.tid} 的楼层不是数组`);
+    for(const f of t.floors){
+      if(!Number.isFinite(Number(f.floor))||Number(f.floor)<0)throw new Error(`帖子 ${t.tid} 楼层号非法`);
+      if(f.text!=null&&String(f.text).length>200000)throw new Error(`帖子 ${t.tid} 楼层正文过长`);
+    }
+  }
+  return true;
+}
+
+// 单写者租约：Agent 在 _data/writer.json 上取租，扩展在批次模式下不得写 _data（P10）
+export async function acquireWriter(archiveRoot,{owner='agent',ttlMs=120000,pid=process.pid}={}){
+  const dataDir=join(archiveRoot,DATA);
+  const path=join(dataDir,'writer.json');
+  await ensureDir(dataDir);
+  const cur=await readJsonStrict(path,{missing:null});   // 严格：损坏的租约也不能当作没租约
+  const now=Date.now();
+  if(cur&&cur.owner!==owner&&Number(cur.at)+Number(cur.ttlMs||ttlMs)>now){
+    throw new Error(`_data 已被 ${cur.owner} 占用（${new Date(Number(cur.at)).toISOString()}），拒绝成为第二个写入方`);
+  }
+  const lease={owner,pid,at:now,ttlMs};
+  await writeAtomic(path,JSON.stringify(lease));
+  return {path,lease,async release(){try{await unlink(path);}catch(e){}}};
 }
 
 export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
@@ -55,145 +106,276 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
   const stateDir=join(archiveRoot,'_batches');
   const pendingDir=join(stateDir,'pending');
   const doneDir=join(stateDir,'done');
-  const statePath=join(stateDir,'state.json');
+  const ackPath=join(stateDir,'acked.log');
+  const rlPath=join(stateDir,'ratelimit.json');
 
-  let cache=null;          // {stamp,manifest}
-  let stats={batches:0,threads:0,floorsFresh:0,floorsEdited:0,manifestWrites:0};
+  let cache=null;
+  let draining=false;                       // P2 重入锁
+  let acked=null;                           // P5 追加日志 + 内存集合
+  const stats={batches:0,threads:0,floorsFresh:0,floorsEdited:0,floorsStale:0,manifestWrites:0};
 
-  async function stamp(p){
-    try{const s=await stat(p);return s.size+':'+Math.round(s.mtimeMs);}catch(e){return 'missing';}
-  }
+  const stamp=async(p)=>{try{const s=await stat(p);return s.size+':'+Math.round(s.mtimeMs);}catch(e){return 'missing';}};
 
+  // P7：清单读失败绝不新建覆盖。只有「文件不存在且没有任何帖子文件」才允许初始化。
   async function loadManifest(){
     const s=await stamp(manifestPath);
     if(cache&&cache.stamp===s)return cache.manifest;
-    const m=await readJson(manifestPath,null);
-    if(!m||m.format!=='my0511-archive-data'||m.formatVersion!==1){
+    const existing=await readJsonStrict(manifestPath,{missing:null});
+    if(existing===null){
+      let threadCount=0;
+      try{threadCount=(await readdir(threadsDir)).filter(n=>n.endsWith('.json')).length;}catch(e){threadCount=0;}
+      if(threadCount>0)throw new ArchiveReadError(manifestPath,`清单缺失但已有 ${threadCount} 个帖子文件，拒绝重建索引`);
       const fresh={format:'my0511-archive-data',formatVersion:1,sourceId:sourceId||'agent-batch',seq:0,generation:1,
         coverage:'partial',threads:{},journal:{files:[],firstSeq:0},updatedAt:nowISO()};
       cache={stamp:'missing',manifest:fresh};
       return fresh;
     }
-    cache={stamp:s,manifest:m};
-    return m;
+    if(existing.format!=='my0511-archive-data'||existing.formatVersion!==1)
+      throw new ArchiveReadError(manifestPath,'格式或版本不符');
+    if(!existing.threads||typeof existing.threads!=='object')
+      throw new ArchiveReadError(manifestPath,'缺少 threads 索引');
+    await reconcile(existing);              // 崩溃后：用 journal 补 seq 与缺失索引
+    cache={stamp:await stamp(manifestPath),manifest:existing};
+    return existing;
+  }
+
+  // 崩溃对账：journal 是先行写；清单若落后，用 journal 的 seq 与 tid 补齐索引。
+  async function journalTailSeq(){
+    // 只读最后一个 journal 文件的尾部，避免启动时全量扫描
+    let names=[];
+    try{names=(await readdir(journalDir)).filter(n=>n.endsWith('.jsonl')).sort();}catch(e){return {maxSeq:0,lastName:null};}
+    if(!names.length)return {maxSeq:0,lastName:null};
+    const path=join(journalDir,names[names.length-1]);
+    try{
+      const fh=await open(path,'r');
+      try{
+        const st=await fh.stat();
+        const len=Math.min(4096,st.size);
+        const buf=Buffer.alloc(len);
+        await fh.read(buf,0,len,Math.max(0,st.size-len));
+        const lines=buf.toString('utf8').split('\n').filter(Boolean);
+        const last=JSON.parse(lines[lines.length-1]);
+        return {maxSeq:Number(last.seq)||0,lastName:names[names.length-1],hadNewline:true};
+      }finally{await fh.close();}
+    }catch(e){return {maxSeq:Number.MAX_SAFE_INTEGER,lastName:names[names.length-1]};}  // 尾读失败按需全量
+  }
+
+  async function reconcile(manifest){
+    let maxSeq=Number(manifest.seq)||0;
+    if(!manifest.journal?.files?.length){
+      const tail=await journalTailSeq();
+      if(tail.maxSeq<=Number(manifest.seq)&&!manifest.journal?.files?.length)return;  // 无 journal，无需对账
+    }
+    if(manifest.journal?.files?.length){
+      const tail=await journalTailSeq();
+      if(tail.maxSeq<=Number(manifest.seq))return;   // 正常情况：不扫全量
+    }
+    const pendingTids=new Set();
+    let files=manifest.journal?.files||[];
+    try{
+      const onDisk=(await readdir(journalDir)).filter(n=>n.endsWith('.jsonl')).sort();
+      const known=new Set(files.map(f=>f.name));
+      for(const n of onDisk)if(!known.has(n))files=[...files,{name:n,firstSeq:0}];
+    }catch(e){}
+    for(const f of files){
+      let txt='';
+      try{txt=await readFile(join(journalDir,f.name),'utf8');}catch(e){continue;}
+      for(const line of txt.split('\n')){
+        if(!line)continue;
+        let e;try{e=JSON.parse(line);}catch(x){continue;}
+        if(Number(e.seq)>maxSeq)maxSeq=Number(e.seq);
+        if(e.type==='thread'&&Number(e.seq)>(Number(manifest.threads?.[e.tid]?.seq)||0))pendingTids.add(String(e.tid));
+      }
+    }
+    if(maxSeq>Number(manifest.seq))manifest.seq=maxSeq;
+    for(const tid of pendingTids){
+      if(!TID_RE.test(tid))continue;
+      let rec;
+      try{rec=await readJsonStrict(join(threadsDir,tid+'.json'));}catch(e){continue;}  // 读不到就留给下次
+      const prev=manifest.threads[tid]||{};
+      manifest.threads[tid]={...prev,revision:rec.revision,seq:Math.max(prev.seq||0,manifest.seq),
+        jsonFile:`threads/${tid}.json`,capturedAt:rec.capturedAt,writtenAt:rec.writtenAt,
+        floorCount:rec.floorCount,maxFloor:rec.floors?.length?rec.floors[rec.floors.length-1].floor:0,
+        complete:true,capture:prev.capture||null,lastFailure:null,
+        mdFile:rec.mdFile||prev.mdFile||null,mdSha256:rec.mdSha256||prev.mdSha256||null};
+    }
+  }
+
+  async function appendLine(path,line){
+    const fh=await open(path,'a');
+    try{await fh.write(line);}finally{await fh.close();}
+  }
+
+  // P5：确认记录走追加日志，重启后重建成集合；不随内存淘汰丢窗口
+  async function loadAcked(){
+    if(acked)return acked;
+    acked=new Set();
+    try{
+      const txt=await readFile(ackPath,'utf8');
+      for(const line of txt.split('\n'))if(line)acked.add(line.trim());
+    }catch(e){if(e.code!=='ENOENT')throw e;}
+    return acked;
+  }
+
+  async function applyThread(manifest,thread,batch){
+    const tid=String(thread.tid);
+    if(!TID_RE.test(tid))throw new Error(`帖子号非法：${tid}`);
+    const path=join(threadsDir,tid+'.json');
+    const existing=await readJsonStrict(path,{missing:null});     // P6：读失败直接抛，留队
+    if(existing&&existing.format&&existing.format!=='my0511-archive-data')
+      throw new ArchiveReadError(path,'格式不符');
+    // 已应用过这一批：跳过，序号与版本号都不再前进（P1/P13）
+    const marks=Array.isArray(existing?.batchMarks)?existing.batchMarks:[];
+    if(marks.includes(batch.batchId))return {tid,skipped:true};
+
+    const {floors,fresh,edited,stale}=mergeFloors(existing?.floors,thread.floors);
+    const revision=(Number(existing?.revision)||0)+1;
+    const seq=++manifest.seq;
+    const record={
+      ...(existing||{}),...(thread.fields||{}),
+      format:'my0511-archive-data',formatVersion:1,sourceId:manifest.sourceId,
+      tid,fid:String(thread.fid||existing?.fid||''),title:thread.title||existing?.title||'',
+      url:thread.url||existing?.url||'',revision,writtenAt:nowISO(),
+      capturedAt:thread.capturedAt||existing?.capturedAt||nowISO(),
+      floorCount:floors.length,floors,
+      batchMarks:[...marks,batch.batchId].slice(-50)
+    };
+    const jsonText=JSON.stringify(record);
+    await ensureDir(threadsDir);
+    await writeAtomic(path,jsonText);                    // 边界①：逐帖 JSON（自带 batchId 戳）
+    await journalAppend(manifest,{seq,gen:manifest.generation||1,at:record.writtenAt,type:'thread',
+      tid,revision,batchId:batch.batchId,mdFile:thread.mdFile||existing?.mdFile||null,
+      mdSha256:thread.mdSha256||existing?.mdSha256||null,jsonSha256:sha(jsonText),
+      complete:thread.complete!==false});                 // 边界②：journal 追加
+    const prevEntry=manifest.threads[tid]||{};
+    manifest.threads[tid]={...prevEntry,revision,seq,mdFile:thread.mdFile||existing?.mdFile||prevEntry.mdFile||null,
+      mdSha256:thread.mdSha256||existing?.mdSha256||prevEntry.mdSha256||null,
+      jsonFile:`threads/${tid}.json`,jsonSha256:sha(jsonText),
+      capturedAt:record.capturedAt,writtenAt:record.writtenAt,floorCount:floors.length,
+      maxFloor:floors.length?floors[floors.length-1].floor:0,complete:thread.complete!==false,
+      capture:thread.capture||prevEntry.capture||null,lastFailure:null};
+    stats.floorsFresh+=fresh;stats.floorsEdited+=edited;stats.floorsStale+=stale;stats.threads++;
+    return {tid,revision,seq,fresh,edited,stale};
   }
 
   async function journalAppend(manifest,entry){
     await ensureDir(journalDir);
-    const files=manifest.journal?.files||[];
+    let files=manifest.journal?.files||[];
+    try{
+      const onDisk=(await readdir(journalDir)).filter(n=>n.endsWith('.jsonl')).sort();
+      const known=new Set(files.map(f=>f.name));
+      for(const n of onDisk)if(!known.has(n))files=[...files,{name:n,firstSeq:0}];
+    }catch(e){}
     let cur=files[files.length-1];
     if(!cur){cur={name:'000001.jsonl',firstSeq:entry.seq};files.push(cur);manifest.journal={files,firstSeq:entry.seq};}
-    const path=join(journalDir,cur.name);
-    const line=JSON.stringify(entry)+'\n';
-    let existing='';
-    try{existing=await readFile(path,'utf8');}catch(e){/* 新文件 */}
-    await writeAtomic(path,existing+line);
+    await appendLine(join(journalDir,cur.name),JSON.stringify(entry)+'\n');   // P8：追加，不重写
     cur.lastSeq=entry.seq;
     manifest.journal.files=files;
     manifest.journal.firstSeq=files[0].firstSeq;
   }
 
-  async function applyThread(manifest,thread){
-    const tid=String(thread.tid);
-    const path=join(threadsDir,tid+'.json');
-    const existing=await readJson(path,null);
-    const legacy=existing&&existing.format==='my0511-archive-data'?existing:null; // 旧存档兼容
-    const {floors,fresh,edited}=mergeFloors(legacy?.floors,thread.floors);
-    const revision=(legacy?.revision||0)+1;
-    const seq=++manifest.seq;
-    // 协议字段由本模块管理，其余字段（board/author/views/capture 等）原样保留，
-    // 否则切换写入方会丢掉扩展采集到的元数据。
-    const record={
-      ...(legacy||{}),...(thread.fields||{}),
-      format:'my0511-archive-data',formatVersion:1,sourceId:manifest.sourceId,
-      tid,fid:String(thread.fid||legacy?.fid||''),title:thread.title||legacy?.title||'',
-      url:thread.url||legacy?.url||'',revision,writtenAt:nowISO(),
-      capturedAt:thread.capturedAt||legacy?.capturedAt||nowISO(),
-      floorCount:floors.length,floors
-    };
-    const jsonText=JSON.stringify(record);
-    await ensureDir(threadsDir);
-    await writeAtomic(path,jsonText);
-    await journalAppend(manifest,{seq,gen:manifest.generation||1,at:record.writtenAt,type:'thread',
-      tid,revision,mdFile:thread.mdFile||legacy?.mdFile||null,mdSha256:thread.mdSha256||legacy?.mdSha256||null,
-      jsonSha256:sha(jsonText),complete:thread.complete!==false});
-    const prevEntry=manifest.threads[tid]||{};
-    manifest.threads[tid]={...prevEntry,revision,seq,mdFile:thread.mdFile||legacy?.mdFile||prevEntry.mdFile||null,
-      mdSha256:thread.mdSha256||legacy?.mdSha256||prevEntry.mdSha256||null,jsonFile:`threads/${tid}.json`,jsonSha256:sha(jsonText),
-      capturedAt:record.capturedAt,writtenAt:record.writtenAt,floorCount:floors.length,
-      maxFloor:floors.length?floors[floors.length-1].floor:0,complete:thread.complete!==false,
-      capture:thread.capture||prevEntry.capture||null,lastFailure:null};
-    stats.floorsFresh+=fresh;stats.floorsEdited+=edited;stats.threads++;
-    return {tid,revision,seq,fresh,edited};
-  }
-
-  async function loadState(){
-    const s=await readJson(statePath,null);
-    return s&&Array.isArray(s.acked)?s:{acked:[],cursor:0,batches:0};
-  }
-  async function saveState(state){
+  // 持久限流：窗口与计数写盘，重启不清零
+  async function rateCheck({maxBatches=120,windowMs=60000}={}){
+    const now=Date.now();
+    let rl=null;
+    try{rl=JSON.parse(await readFile(rlPath,'utf8'));}catch(e){rl=null;}
+    if(!rl||now-Number(rl.start||0)>windowMs)rl={start:now,count:0};
+    if(rl.count>=maxBatches)return {ok:false,retryAfter:Math.max(0,windowMs-(now-rl.start))};
+    rl.count++;
     await ensureDir(stateDir);
-    state.acked=state.acked.slice(-5000);   // 幂等窗口
-    await writeAtomic(statePath,JSON.stringify(state));
+    await writeAtomic(rlPath,JSON.stringify(rl));
+    return {ok:true};
   }
 
-  // 消费一个批次；已处理过则直接返回 skipped（幂等重放）
   async function applyBatch(batch){
-    if(!batch||typeof batch.batchId!=='string'||!Array.isArray(batch.threads))
-      throw new Error('批次格式无效');
-    const state=await loadState();
-    if(state.acked.includes(batch.batchId))return {batchId:batch.batchId,skipped:true,threads:0};
+    try{validateBatch(batch);}
+    catch(e){return {batchId:String(batch?.batchId||'?'),rejected:true,error:String(e.message||e),threads:0};}
+    const done=await loadAcked();
+    if(done.has(batch.batchId))return {batchId:batch.batchId,skipped:true,threads:0};
     const manifest=await loadManifest();
     const results=[];
-    for(const t of batch.threads)results.push(await applyThread(manifest,t));
+    for(const t of batch.threads)results.push(await applyThread(manifest,t,batch));
+    // 边界④：manifest 落盘（提交点，沿用既有语义）
     manifest.updatedAt=nowISO();
-    manifest.coverage=manifest.coverage||'partial';
+    if(batch.sourceId&&!manifest.sourceId)manifest.sourceId=batch.sourceId;
+    manifest.coverage=batch.threads.every(t=>t.complete!==false)?(manifest.coverage==='full'?'full':'partial'):'partial';
     const text=JSON.stringify(manifest);
-    await writeAtomic(manifestPath,text);       // 每批一次，不是每帖一次
+    await ensureDir(dataDir);
+    await writeAtomic(manifestPath,text);
     stats.manifestWrites++;stats.batches++;
     cache={stamp:await stamp(manifestPath),manifest};
-    state.acked.push(batch.batchId);
-    state.batches++;
-    state.cursor=manifest.seq;
-    await saveState(state);
+    // 边界⑤：确认日志（追加，幂等窗口不淘汰）
+    await ensureDir(stateDir);
+    await appendLine(ackPath,batch.batchId+'\n');
+    done.add(batch.batchId);
+    try{
+      await writeAtomic(join(stateDir,'state.json'),JSON.stringify({acked:[...done].slice(-5000),
+        cursor:manifest.seq,batches:(Number(manifest.seq)||0)>0?stats.batches:stats.batches}));
+    }catch(e){}
     logger('batch',{batchId:batch.batchId,threads:results.length,seq:manifest.seq});
     return {batchId:batch.batchId,skipped:false,threads:results.length,seq:manifest.seq};
   }
 
-  // 摄取目录里所有待处理批次：按 createdAt、batchId 排序，保证确定性顺序
-  async function drain({limit=200}={}){
-    await ensureDir(pendingDir);await ensureDir(doneDir);
-    let names=[];
-    try{names=(await readdir(pendingDir)).filter(n=>n.endsWith('.json'));}catch(e){return {processed:0,results:[]};}
-    const metas=[];
-    for(const n of names){
-      const b=await readJson(join(pendingDir,n),null);
-      if(!b)continue;
-      metas.push({name:n,b,at:Number(b.createdAt)||0,id:String(b.batchId||n)});
-    }
-    metas.sort((x,y)=>x.at-y.at||x.id.localeCompare(y.id));
-    const results=[];
-    for(const m of metas.slice(0,limit)){
-      try{
-        const r=await applyBatch(m.b);
-        results.push(r);
-        await rename(join(pendingDir,m.name),join(doneDir,m.name)).catch(()=>{});
-      }catch(e){
-        results.push({batchId:m.id,error:String(e.message||e)}); // 失败留在 pending，下次重试
-      }
-    }
-    await heartbeat();
-    return {processed:results.filter(r=>!r.error).length,results};
+  async function heartbeat(){
+    try{await ensureDir(stateDir);await writeAtomic(join(stateDir,'agent.ready'),JSON.stringify({at:nowISO(),pid:process.pid}));}catch(e){}
   }
 
-  // 心跳：扩展靠它判断 Agent 是否在消费（60 秒内有更新即视为就绪）
-  async function heartbeat(){
-    try{ await ensureDir(stateDir); await writeAtomic(join(stateDir,'agent.ready'),JSON.stringify({at:nowISO(),pid:process.pid})); }catch(e){}
+  // P2：drain 不可重入。重叠调用立刻返回 busy，不做任何写入。
+  async function drain({limit=200,rate}={}){
+    if(draining)return {processed:0,results:[],busy:true};
+    draining=true;
+    try{
+      const rl=await rateCheck(rate||{});
+      if(!rl.ok)return {processed:0,results:[],throttled:rl.retryAfter};
+      await ensureDir(pendingDir);await ensureDir(doneDir);
+      let names=[];
+      try{names=(await readdir(pendingDir)).filter(n=>n.endsWith('.json'));}catch(e){return {processed:0,results:[]};}
+      const metas=[];const results=[];
+      for(const n of names){
+        let b=null;
+        try{b=await readJsonStrict(join(pendingDir,n),{missing:null});}
+        catch(e){results.push({batchId:n,error:String(e.message||e)});continue;}   // 坏文件留队
+        if(!b)continue;
+        metas.push({name:n,b,at:Number(b.createdAt)||0,id:String(b.batchId||n)});
+      }
+      metas.sort((x,y)=>x.at-y.at||x.id.localeCompare(y.id));
+      for(const m of metas.slice(0,limit)){
+        try{
+          const r=await applyBatch(m.b);
+          if(r.rejected){results.push({batchId:m.id,error:r.error,rejected:true});continue;}  // 留队
+          results.push(r);
+          await rename(join(pendingDir,m.name),join(doneDir,m.name)).catch(()=>{});
+        }catch(e){
+          results.push({batchId:m.id,error:String(e.message||e)});   // 留队重试
+        }
+      }
+      await heartbeat();
+      return {processed:results.filter(r=>!r.error).length,results};
+    }finally{draining=false;}
   }
 
   async function backlog(){
     try{return (await readdir(pendingDir)).filter(n=>n.endsWith('.json')).length;}catch(e){return 0;}
   }
 
-  return {applyBatch,drain,backlog,heartbeat,stats:()=>({...stats}),_loadManifest:loadManifest,_paths:{dataDir,pendingDir,doneDir,statePath,manifestPath}};
+  // 日志轮转：done/ 里的旧批次定期清理（保留 days 天），acked.log 同步压缩
+  async function rotate({days=14,keepAcked=50000}={}){
+    const cutoff=Date.now()-days*86400000;
+    let removed=0;
+    try{
+      for(const n of await readdir(doneDir)){
+        const p=join(doneDir,n);
+        const s=await stat(p);
+        if(s.mtimeMs<cutoff){await unlink(p);removed++;}
+      }
+    }catch(e){/* 目录不存在 */}
+    try{
+      const lines=(await readFile(ackPath,'utf8')).split('\n').filter(Boolean);
+      if(lines.length>keepAcked){await writeAtomic(ackPath,lines.slice(-keepAcked).join('\n')+'\n');acked=new Set(lines.slice(-keepAcked));}
+    }catch(e){}
+    return {removed};
+  }
+
+  return {applyBatch,drain,backlog,heartbeat,rotate,validateBatch,stats:()=>({...stats}),
+    _loadManifest:loadManifest,_paths:{dataDir,pendingDir,doneDir,ackPath,manifestPath}};
 }

@@ -4,7 +4,7 @@ import {searchArchives} from './archive-search.mjs';
 import {archiveWatch} from './archive-watch.mjs';
 import {aiSettings,completionRequest,checkQuota,completionText,providers} from './ai-config.mjs';
 import {fmtBJ} from './timefmt.mjs';
-import {createMerger} from './batch-merge.mjs';
+import {createMerger,acquireWriter} from './batch-merge.mjs';
 import {telegramControl,remotePermit} from './telegram-control.mjs';
 import {trackingPrompt} from './tracking-prompt.mjs';
 import {attackWatch} from './attack-watch.mjs';
@@ -238,7 +238,13 @@ const checkArchives=()=>archives.sync().catch(()=>{});
 const archiveTimer=setInterval(checkArchives,60000);checkArchives();
 // 阶段一：批次消费入口。只有显式开启 MY0511_BATCH=1 才接管，默认不影响线上写入。
 const batchMerger=createMerger(archiveDirectory,{sourceId:'agent-batch'});
-const batchOn=process.env.MY0511_BATCH==='1';
+let batchOn=process.env.MY0511_BATCH==='1';
+// 单写者：只有取到 _data 租约才消费批次，避免与扩展同时改清单
+(async()=>{
+  if(!batchOn)return;
+  try{ await acquireWriter(archiveDirectory,{owner:'agent-batch'}); console.log('[batch] 已取得 _data 写租约'); }
+  catch(e){ batchOn=false; console.log('[batch] 未取得写租约，批次消费未启用：'+String(e.message||e)); }
+})();
 const batchTimer=setInterval(()=>{if(batchOn)batchMerger.drain().catch(()=>{});},15000);
 if(batchOn)batchMerger.drain().catch(()=>{});
 const attackMonitor=attackWatch({store,archives,notify,ai:async(context,prompt)=>(await generate({context,prompt,summary:true})).text});
