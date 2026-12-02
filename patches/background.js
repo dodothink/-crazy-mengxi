@@ -552,13 +552,14 @@ async function rebuildArchiveData() {
     await set('archiveDataRebuild', { running: false, processed, error: String(e.message || e), at: Date.now() });
   } finally { dataRebuilding = false; }
 }
-async function folderWrite(rec, capture) {
+async function folderWrite(rec, capture, opts) {
   const md = MD.buildThread(rec.thread, rec.floors, { foldFiller: await get('foldFiller', false) });
   const fileName = MD.fileNameFor(rec.thread, rec.floors);
   await ensureOffscreen();
   const r = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'ARCHIVE_WRITE', tid: String(rec.thread.tid), fileName, markdown: md,
-    capture: capture || { known: false }, floorSeqs: await get('archiveDataSeq', {}), instanceId: ((await get('safety380', {})) || {}).profileId });
-  if (r && r.ok) await noteDataResult(r);
+    capture: capture || { known: false }, floorSeqs: await get('archiveDataSeq', {}), instanceId: ((await get('safety380', {})) || {}).profileId,
+    noArchive: !!(opts && opts.noArchive) });
+  if (r && r.ok && !(opts && opts.noArchive)) await noteDataResult(r);
   if (!r || !r.ok) {
     const e = new Error((r && r.error) || (r && r.needPermission ? '存档文件夹需要重新授权' : '写入失败'));
     e.needPermission = !!(r && r.needPermission); e.noFolder = !!(r && r.noFolder);
@@ -569,10 +570,22 @@ async function folderWrite(rec, capture) {
 
 // 阶段一：采集结果进小批次，由 Agent 合并。开关关闭时完全走原来的整库写入。
 let batchBuf = [];
+// 内容指纹：写成功但回执丢失时会重试同一批，批次号必须由内容决定，否则会重复入档
+function batchFingerprint(threads) {
+  let h = 0x811c9dc5;
+  const feed = (str) => { for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = (h * 0x01000193) >>> 0; } };
+  for (const t of threads) {
+    const last = (t.floors || []).reduce((m, f) => Math.max(m, Number(f.floor) || 0), 0);
+    feed(`${t.tid}|${t.mdSha256 || ''}|${t.floors ? t.floors.length : 0}|${last}|${t.capturedAt || ''}`);
+  }
+  return h.toString(36).padStart(7, '0');
+}
+const BATCH_BUF_MAX = 500;
 async function flushBatch() {
   if (!batchBuf.length) return;
-  const batch = { batchId: 'b' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
-    sourceId: 'edge-collector', createdAt: Date.now(), threads: batchBuf.splice(0) };
+  const threads = batchBuf.splice(0);
+  const batch = { batchId: 'b' + batchFingerprint(threads), sourceId: 'edge-collector',
+    createdAt: Date.now(), threads };
   try {
     await ensureOffscreen();
     const r = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'BATCH_WRITE',
@@ -586,6 +599,10 @@ async function flushBatch() {
   }
 }
 async function enqueueBatch(rec, capture, fileName) {
+  if (batchBuf.length >= BATCH_BUF_MAX) {
+    await set('lastBatchError', { at: Date.now(), error: `批次缓冲已满 ${BATCH_BUF_MAX} 条，暂停入队` });
+    throw new Error(`批次缓冲已满（${BATCH_BUF_MAX}），等 Agent 恢复后自动清空`);
+  }
   const t = rec.thread || {};
   batchBuf.push({ tid: String(t.tid), fid: String(t.fid || ''), title: t.title || '', url: t.url || '',
     floors: rec.floors || [], mdFile: fileName || null, mdSha256: t.mdSha256 || null,
@@ -604,10 +621,12 @@ async function autoExport(rec, capture) {
   if (useFolder && !(await FS.getHandle().catch(() => null))) { useFolder = false; await set('useFolder', false); }
   if (useFolder) {
     try {
-      fileName = await folderWrite(rec, capture);
+      const batchMode = await get('batchMode', false);
+      // 批次模式：只写 Markdown，机读归档交给 Agent（单一写入方）
+      fileName = await folderWrite(rec, capture, { noArchive: batchMode });
       await set('folderAuthNeeded', false);
       await chrome.storage.local.remove('lastExportError');
-      if (await get('batchMode', false)) await enqueueBatch(rec, capture, fileName);
+      if (batchMode) await enqueueBatch(rec, capture, fileName);
     } catch (e) {
       if (e.needPermission) {
         await set('folderAuthNeeded', true);
