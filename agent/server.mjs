@@ -239,18 +239,34 @@ const archiveTimer=setInterval(checkArchives,60000);checkArchives();
 // 阶段一：批次消费入口。只有显式开启 MY0511_BATCH=1 才接管，默认不影响线上写入。
 const batchMerger=createMerger(archiveDirectory,{sourceId:'agent-batch'});
 let batchOn=process.env.MY0511_BATCH==='1';
-// 单写者：只有取到 _data 租约才消费批次，避免与扩展同时改清单
-(async()=>{
-  if(!batchOn)return;
-  try{ await acquireWriter(archiveDirectory,{owner:'agent-batch'}); console.log('[batch] 已取得 _data 写租约'); }
+let leaseOk=false, lease=null, inflight=null;
+// 单写者：租约拿到之前绝不 drain，避免与扩展同时改清单
+const leaseReady=(async()=>{
+  if(!batchOn)return false;
+  try{ lease=await acquireWriter(archiveDirectory,{owner:'agent-batch'}); leaseOk=true; console.log('[batch] 已取得 _data 写租约'); }
   catch(e){ batchOn=false; console.log('[batch] 未取得写租约，批次消费未启用：'+String(e.message||e)); }
+  return leaseOk;
 })();
-const batchTimer=setInterval(()=>{if(batchOn)batchMerger.drain().catch(()=>{});},15000);
-if(batchOn)batchMerger.drain().catch(()=>{});
+function runDrain(){
+  if(!batchOn||!leaseOk||inflight)return;
+  inflight=batchMerger.drain().catch(()=>{}).finally(()=>{inflight=null;});
+}
+const batchTimer=setInterval(runDrain,15000);
+leaseReady.then(()=>runDrain());
 const attackMonitor=attackWatch({store,archives,notify,ai:async(context,prompt)=>(await generate({context,prompt,summary:true})).text});
 const attackTimer=setInterval(()=>attackMonitor.tick(),30000);attackMonitor.tick();
 const digestTimer=setInterval(()=>digestService.tick(),30000);digestService.tick();
 const serviceTimer=setInterval(()=>service.tick(),30000);service.tick();
+let shuttingDown=false;
+async function shutdown(sig){
+  if(shuttingDown)return; shuttingDown=true;
+  batchOn=false;
+  clearInterval(batchTimer);
+  try{ if(inflight)await inflight; }catch(e){}
+  try{ if(lease)await lease.release(); }catch(e){}
+  console.log(`[batch] ${sig}：已等在途 drain 结束并释放写租约`);
+  process.exit(0);
+}
 for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>{clearInterval(timer);clearInterval(archiveTimer);clearInterval(batchTimer);clearInterval(serviceTimer);clearInterval(attackTimer);clearInterval(digestTimer);server.close(()=>{store.close();process.exit(0);});});
 
 async function deliver(payload){

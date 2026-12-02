@@ -65,6 +65,15 @@ export function mergeFloors(existing,incoming){
   return {floors,fresh,edited,stale};
 }
 
+// 阅读器遇到无效网址会整份存档读取失败（P12），所以入库前就规范化
+export function normalizeUrl(thread){
+  const url=String(thread.url||'').trim();
+  if(/^https?:\/\/[^\s]+$/.test(url))return url;
+  const tid=String(thread.tid||''),fid=String(thread.fid||'');
+  if(TID_RE.test(tid)&&TID_RE.test(fid))return `https://bbs.my0511.com/f${fid}b-t${tid}z`;
+  throw new Error(`帖子 ${tid} 网址无效且无法推导`);
+}
+
 export function validateBatch(batch){
   if(!batch||typeof batch!=='object')throw new Error('批次不是对象');
   if(typeof batch.batchId!=='string'||!BATCH_RE.test(batch.batchId))throw new Error(`批次号非法：${batch.batchId}`);
@@ -79,6 +88,7 @@ export function validateBatch(batch){
       if(!Number.isFinite(Number(f.floor))||Number(f.floor)<0)throw new Error(`帖子 ${t.tid} 楼层号非法`);
       if(f.text!=null&&String(f.text).length>200000)throw new Error(`帖子 ${t.tid} 楼层正文过长`);
     }
+    normalizeUrl(t);                     // 网址不合法且推不出来：整批拒收，避免污染存档（P12）
   }
   return true;
 }
@@ -128,12 +138,22 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
       const fresh={format:'my0511-archive-data',formatVersion:1,sourceId:sourceId||'agent-batch',seq:0,generation:1,
         coverage:'partial',threads:{},journal:{files:[],firstSeq:0},updatedAt:nowISO()};
       cache={stamp:'missing',manifest:fresh};
+      await ensureDir(dataDir);
+      await writeAtomic(join(dataDir,'source.json'),JSON.stringify({format:'my0511-archive-data',
+        formatVersion:1,sourceId:fresh.sourceId}));
       return fresh;
     }
     if(existing.format!=='my0511-archive-data'||existing.formatVersion!==1)
       throw new ArchiveReadError(manifestPath,'格式或版本不符');
     if(!existing.threads||typeof existing.threads!=='object')
       throw new ArchiveReadError(manifestPath,'缺少 threads 索引');
+    // 老的存档可能没有 source.json（扩展端只有 publish 时才写），补一份，否则阅读器读不了
+    try{ await readFile(join(dataDir,'source.json'),'utf8'); }
+    catch(e){
+      if(e.code==='ENOENT'){ await ensureDir(dataDir);
+        await writeAtomic(join(dataDir,'source.json'),JSON.stringify({format:'my0511-archive-data',
+          formatVersion:1,sourceId:existing.sourceId||sourceId||'agent-batch'})); }
+    }
     await reconcile(existing);              // 崩溃后：用 journal 补 seq 与缺失索引
     cache={stamp:await stamp(manifestPath),manifest:existing};
     return existing;
@@ -235,7 +255,7 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
       ...(existing||{}),...(thread.fields||{}),
       format:'my0511-archive-data',formatVersion:1,sourceId:manifest.sourceId,
       tid,fid:String(thread.fid||existing?.fid||''),title:thread.title||existing?.title||'',
-      url:thread.url||existing?.url||'',revision,writtenAt:nowISO(),
+      url:normalizeUrl(thread),revision,writtenAt:nowISO(),
       capturedAt:thread.capturedAt||existing?.capturedAt||nowISO(),
       floorCount:floors.length,floors,
       batchMarks:[...marks,batch.batchId].slice(-50)
