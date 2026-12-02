@@ -131,13 +131,18 @@ async function showFolder() {
   await send({ type: 'SET', key: 'useFolder', value: !!st.has });
   // 4.0：授权有效时，顺手把之前没写成的帖子补写（后台执行，不用等）
   if (st.has && st.perm === 'granted') send({ type: 'FLUSH_EXPORTS' }).catch(() => {});
+  const reauth = $('reauth');
+  if (reauth) reauth.hidden = !(st.has && st.perm !== 'granted');
   if (st.has && st.perm !== 'granted') {
-    $('folder').style.cursor = 'pointer';
-    $('folder').onclick = async () => {
+    const ask = async () => {
       const f = await ArchiveFolder.folder(true);
       if (f.ok) { setStatus('已重新授权，正在补写没写成的帖子……'); await send({ type: 'FLUSH_EXPORTS' }).catch(() => {}); }
+      else if (f.error) setStatus(f.error);
       showFolder();
     };
+    $('folder').style.cursor = 'pointer';
+    $('folder').onclick = ask;
+    if (reauth) reauth.onclick = ask;
   }
 }
 
@@ -383,5 +388,5 @@ function updateSelection() {
 
 // 打开合并版工作台（采集 + AI 回复）
 document.getElementById('openWorkbench')?.addEventListener('click',()=>{
-  chrome.tabs.create({url:chrome.runtime.getURL('addons/workbench.html')});
+  chrome.tabs.create({url:chrome.runtime.getURL('control.html')+'#ai'});
 });

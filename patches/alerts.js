@@ -113,7 +113,7 @@ const Alerts = (() => {
     const list = await Safety.read('alerts', []);
     const x = list.find((a) => a.id === id);
     if (x && x.url) { await chrome.tabs.create({ url: x.url }); await markRead([id]); }
-    else chrome.tabs.create({ url: chrome.runtime.getURL('addons/workbench.html') });
+    else chrome.tabs.create({ url: chrome.runtime.getURL('control.html') + '#ai' });
     chrome.notifications.clear(nid);
   });
 
