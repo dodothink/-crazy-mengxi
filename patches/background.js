@@ -500,7 +500,7 @@ async function noteDataResult(r) {
   if (r && r.data && r.data.sourceId) {
     await noteDataSeq(r.data); await chrome.storage.local.remove('archiveDataError');
     // 4.3.2：和读帖联动——每个帖子写完，发现机读存档还没收录全（或上次重建中断），马上在后台接着补，不等定时检查
-    if (r.data.coverage !== 'full' || r.data.rebuilding) maybeAutoRebuild(true).catch(() => {});
+    if (!(await get('batchMode', false)) && (r.data.coverage !== 'full' || r.data.rebuilding)) maybeAutoRebuild(true).catch(() => {});
   }
   else if (r && r.dataError) await set('archiveDataError', { at: Date.now(), error: r.dataError });
 }
@@ -517,6 +517,13 @@ function captureOf(job, ok, reason) {
 }
 // 采集失败/跳过，记进机读清单（没选文件夹或没授权时安静跳过）
 async function reportFailure(job, reason) {
+  // 批次模式：机读归档由 Agent 写入，扩展不能再动 _data。失败原因留在本地，切回后自动补报。
+  if (await get('batchMode', false)) {
+    const pending = await get('pendingFailures', []);
+    pending.push({ tid: String(job && job.tid || ''), reason: String(reason || ''), at: Date.now() });
+    await set('pendingFailures', pending.slice(-200));
+    return;
+  }
   try {
     if (!(await get('useFolder', false))) return;
     await ensureOffscreen();

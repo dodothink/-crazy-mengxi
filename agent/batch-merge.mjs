@@ -195,7 +195,7 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
         const last=JSON.parse(lines[lines.length-1]);
         return {maxSeq:Number(last.seq)||0,lastName:names[names.length-1],hadNewline:true};
       }finally{await fh.close();}
-    }catch(e){return {maxSeq:Number.MAX_SAFE_INTEGER,lastName:names[names.length-1]};}  // 尾读失败按需全量
+    }catch(e){return {maxSeq:0,lastName:names[names.length-1],broken:true};}  // 尾读失败：走全量对账，绝不编造序号
   }
 
   // 崩溃对账：journal 先行写、逐帖 JSON 先行写都可能领先于清单。
@@ -208,7 +208,7 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
     let names=[];
     try{names=(await readdir(threadsDir)).filter(n=>n.endsWith('.json'));}catch(e){names=[];}
     const known=Object.keys(manifest.threads||{}).length;
-    const stale=names.length>known||maxSeq>Number(manifest.seq);
+    const stale=tail.broken||names.length>known||maxSeq>Number(manifest.seq);
     if(!stale)return false;
 
     // journal 里每帖的最新 seq / md 信息（tail 之后的部分也要）
@@ -219,7 +219,8 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
         for(const line of txt.split('\n')){
           if(!line)continue;
           let e;try{e=JSON.parse(line);}catch(x){continue;}
-          if(Number(e.seq)>maxSeq)maxSeq=Number(e.seq);
+          const sq=Number(e.seq);
+          if(Number.isSafeInteger(sq)&&sq>maxSeq)maxSeq=sq;     // 半行/垃圾行不能污染序号
           if(e.type==='thread')journalInfo.set(String(e.tid),e);
         }
       }
@@ -253,7 +254,7 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
         mdFile:mf,mdSha256:ms};
       repaired++;
     }
-    if(maxSeq>Number(manifest.seq))manifest.seq=maxSeq;
+    if(Number.isSafeInteger(maxSeq)&&maxSeq>Number(manifest.seq))manifest.seq=maxSeq;
     if(repaired||maxSeq>Number(manifest.seq)){
       manifest.updatedAt=nowISO();
       await ensureDir(dataDir);

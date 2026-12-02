@@ -239,14 +239,20 @@ const archiveTimer=setInterval(checkArchives,60000);checkArchives();
 // 阶段一：批次消费入口。只有显式开启 MY0511_BATCH=1 才接管，默认不影响线上写入。
 const batchMerger=createMerger(archiveDirectory,{sourceId:'agent-batch'});
 let batchOn=process.env.MY0511_BATCH==='1';
+var shuttingDown=false;
 let leaseOk=false, lease=null, inflight=null;
 // 单写者：租约拿到之前绝不 drain，避免与扩展同时改清单
-const leaseReady=(async()=>{
-  if(!batchOn)return false;
-  try{ lease=await acquireWriter(archiveDirectory,{owner:'agent-batch',ttlMs:30000}); leaseOk=true; console.log('[batch] 已取得 _data 写租约'); }
-  catch(e){ batchOn=false; console.log('[batch] 未取得写租约，批次消费未启用：'+String(e.message||e)); }
-  return leaseOk;
-})();
+let leaseTimer=null;
+function tryLease(){
+  if(shuttingDown||leaseOk)return;
+  acquireWriter(archiveDirectory,{owner:'agent-batch',ttlMs:30000})
+    .then((l)=>{ lease=l; leaseOk=true; console.log('[batch] 已取得 _data 写租约'); runDrain(); })
+    .catch((e)=>{
+      console.log('[batch] 租约被占用，稍后重试：'+String(e.message||e));
+      if(!shuttingDown) leaseTimer=setTimeout(tryLease,15000);   // 退避重试，不在占用时 drain
+    });
+}
+const leaseReady=(async()=>{ if(batchOn)tryLease(); return leaseOk; })();
 function runDrain(){
   if(!batchOn||!leaseOk||inflight)return;
   inflight=batchMerger.drain().catch(()=>{}).finally(async()=>{inflight=null;if(lease)await lease.touch();});
@@ -257,11 +263,11 @@ const attackMonitor=attackWatch({store,archives,notify,ai:async(context,prompt)=
 const attackTimer=setInterval(()=>attackMonitor.tick(),30000);attackMonitor.tick();
 const digestTimer=setInterval(()=>digestService.tick(),30000);digestService.tick();
 const serviceTimer=setInterval(()=>service.tick(),30000);service.tick();
-let shuttingDown=false;
 async function shutdown(sig){
   if(shuttingDown)return; shuttingDown=true;
   batchOn=false;
   for(const t of [timer,archiveTimer,batchTimer,serviceTimer,attackTimer,digestTimer])clearInterval(t);
+  if(leaseTimer){clearTimeout(leaseTimer);leaseTimer=null;}
   try{ if(inflight)await inflight; }catch(e){}
   try{ if(lease)await lease.release(); }catch(e){}
   console.log(`[batch] ${sig}：已等在途 drain 结束并释放写租约`);

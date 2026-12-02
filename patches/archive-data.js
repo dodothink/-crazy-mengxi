@@ -263,7 +263,23 @@
   }
 
   // 正文 Markdown 已经写好之后调用：生成逐帖 JSON、记日志、更新清单（最后一步＝就绪）
+
+  // 批次模式：Agent 持有 _data 写租约时，扩展的任何写入路径都必须让路。
+  // 直接抛可恢复错误，调用方保留失败状态、切回后自动补报。
+  async function agentOwnsData(dir){
+    try{
+      const w=await readJson(dir,'writer.json');
+      if(!w||w.owner!=='agent-batch')return false;
+      const ttl=Number(w.ttlMs||120000);
+      return Date.now()-Number(w.at||0)<ttl;
+    }catch(e){return false;}
+  }
+  async function assertNotAgentOwned(dir){
+    if(await agentOwnsData(dir)){const e=new Error('机读归档当前由 Agent 写入，扩展暂停写 _data');e.agentOwned=true;throw e;}
+  }
+
   async function publish(dir, { tid, fileName, mdText, capture, floorSeqs, instanceId }) {
+    await assertNotAgentOwned(dir);
     return locked(async () => {
       // 发布过程中清单对象会被就地修改（seq+1、写入新条目）。中途任何一步失败，
       // 内存里的清单就比磁盘新；下次发布若复用这份缓存，日志会出现 1 → 3 这样的断号。
@@ -326,6 +342,7 @@
 
   // 采集失败/跳过：不改帖子版本，只在清单里记下最近一次失败，并写日志
   async function recordFailure(dir, { tid, fid, reason, capture, floorSeqs, instanceId }) {
+    await assertNotAgentOwned(dir);
     return locked(async () => {
       const data = await sub(dir, DATA); await claimWriter(data, instanceId); const src = await source(data); const m = await loadManifest(data, src);
       const events = guardRollback(m, (floorSeqs || {})[src.sourceId]);
@@ -342,6 +359,7 @@
   // 从文件夹现有的 Markdown 重建全部机读数据（首次启用、或怀疑不一致时）。分批做，每批返回下一批的起点。
   // 内容没变（Markdown 校验值相同）的帖子保留原版本号，阅读器不会把它们当成新内容。
   async function rebuildBatch(dir, { after = '', limit = 150, floorSeqs, instanceId } = {}) {
+    await assertNotAgentOwned(dir);
     return locked(async () => {
       dropManifestCache();
       const data = await sub(dir, DATA); const tdir = await sub(data, THREADS);
