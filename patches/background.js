@@ -571,12 +571,41 @@ async function folderWrite(rec, capture, opts) {
 // 阶段一：采集结果持久入队（先落盘，再标记已导出）。
 // MV3 service worker 随时会被回收，所以不留内存缓冲：一次采集写一个批次文件。
 const BATCH_MAX_PENDING = 2000;
-function threadBatchId(entry) {
-  let h = 0x811c9dc5;
-  const feed = (str) => { for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = (h * 0x01000193) >>> 0; } };
-  const last = (entry.floors || []).reduce((m, f) => Math.max(m, Number(f.floor) || 0), 0);
-  feed(`${entry.tid}|${entry.mdSha256 || ''}|${entry.floors ? entry.floors.length : 0}|${last}|${entry.capturedAt || ''}`);
-  return 'b' + h.toString(36).padStart(7, '0');
+// 批次号＝有效批次内容的 SHA-256。必须包含正文与历史，否则「同 tid、同楼层数、
+// 同最大楼号、正文不同」会撞成同一个 ID，Agent 会把第二份当重复跳过。
+// 只取影响归档的字段，且全部来自采集记录本身（不含 Date.now），重试沿用同一 ID。
+function canonicalBatchContent(entry) {
+  const stable = (v) => {
+    if (Array.isArray(v)) return '[' + v.map(stable).join(',') + ']';
+    if (v && typeof v === 'object') return '{' + Object.keys(v).sort()
+      .filter((k) => v[k] !== undefined && v[k] !== null)
+      .map((k) => JSON.stringify(k) + ':' + stable(v[k])).join(',') + '}';
+    return JSON.stringify(v === undefined ? null : v);
+  };
+  const f = entry.floors || [];
+  const floors = f.map((x) => ({
+    floor: Number(x.floor) || 0,
+    author: x.author || null,
+    time: x.time || null,
+    text: String(x.text == null ? '' : x.text),
+    hidden: !!x.hidden,
+    fingerprint: x.fingerprint || null,
+    history: Array.isArray(x.history) ? x.history.map((h) => String(h.text == null ? '' : h.text)) : null,
+  }));
+  const fields = entry.fields || {};
+  const keep = ['board', 'category', 'author', 'createdAt', 'views', 'replies', 'editedFloors', 'hiddenFloors', 'foldedFloors'];
+  const picked = {};
+  for (const k of keep) if (fields[k] !== undefined && fields[k] !== null) picked[k] = fields[k];
+  return stable({
+    tid: String(entry.tid), fid: String(entry.fid || ''), title: entry.title || '',
+    url: entry.url || '', floors, fields: picked,
+    foldedFloors: entry.foldedFloors || (entry.fields && entry.fields.foldedFloors) || null,
+  });
+}
+async function threadBatchId(entry) {
+  const buf = new TextEncoder().encode(canonicalBatchContent(entry));
+  const digest = await crypto.subtle.digest('SHA-256', buf);
+  return 'b' + [...new Uint8Array(digest)].slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 async function batchStats() {
   try {
@@ -586,7 +615,7 @@ async function batchStats() {
   } catch (e) { return { ok: false }; }
 }
 async function enqueueThread(entry) {
-  const batchId = threadBatchId(entry);
+  const batchId = await threadBatchId(entry);
   const st = await batchStats();
   if (st.ok && (st.pending || 0) >= BATCH_MAX_PENDING) {
     const err = { at: Date.now(), error: `磁盘积压已达 ${BATCH_MAX_PENDING} 批，暂停投递` };

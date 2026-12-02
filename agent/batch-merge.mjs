@@ -260,6 +260,20 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
       floorCount:floors.length,floors,
       batchMarks:[...marks,batch.batchId].slice(-50)
     };
+    // 入队先于 Markdown 写入：Markdown 可能没写成功，校验值也可能对不上。
+    // 以磁盘为准核对，别把悬空引用写进归档。
+    let mdFile=thread.mdFile||existing?.mdFile||null,
+        mdSha=thread.mdSha256||existing?.mdSha256||null, mdState='ok';
+    if(mdFile){
+      try{
+        const buf=await readFile(join(archiveRoot,mdFile));
+        const actual=sha(buf);
+        if(!mdSha||mdSha!==actual){ mdSha=actual; mdState=mdSha&&record.mdSha256?'mismatch':'computed'; }
+      }catch(e){
+        if(e.code==='ENOENT'){ mdFile=null; mdSha=null; mdState='missing'; }
+      }
+    }
+    record.mdFile=mdFile; record.mdSha256=mdSha;
     const jsonText=JSON.stringify(record);
     await ensureDir(threadsDir);
     await writeAtomic(path,jsonText);                    // 边界①：逐帖 JSON（自带 batchId 戳）
@@ -268,8 +282,7 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
       mdSha256:thread.mdSha256||existing?.mdSha256||null,jsonSha256:sha(jsonText),
       complete:thread.complete!==false});                 // 边界②：journal 追加
     const prevEntry=manifest.threads[tid]||{};
-    manifest.threads[tid]={...prevEntry,revision,seq,mdFile:thread.mdFile||existing?.mdFile||prevEntry.mdFile||null,
-      mdSha256:thread.mdSha256||existing?.mdSha256||prevEntry.mdSha256||null,
+    manifest.threads[tid]={...prevEntry,revision,seq,mdFile,mdSha256:mdSha,
       jsonFile:`threads/${tid}.json`,jsonSha256:sha(jsonText),
       capturedAt:record.capturedAt,writtenAt:record.writtenAt,floorCount:floors.length,
       maxFloor:floors.length?floors[floors.length-1].floor:0,complete:thread.complete!==false,

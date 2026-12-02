@@ -57,17 +57,7 @@ test('shipped background persists each thread before marking exported (no RAM bu
   assert.ok(writeAt > 0 && markAt > writeAt, '批次落盘成功后才标记已导出');
 });
 
-test('thread batch id is content-stable across reloads (lost ack keeps one id)', (t) => {
-  if (!need(t)) return;
-  const src = read('background.js');
-  const m = /function threadBatchId\(entry\) \{[\s\S]*?\n\}/.exec(src);
-  assert.ok(m, '找不到 threadBatchId');
-  const make = () => { const ctx = {}; vm.runInContext(m[0] + '; this.f=threadBatchId;', vm.createContext(ctx)); return ctx.f; };
-  const a = make(), b = make();                       // 模拟 worker 重启
-  const e = { tid: '1', floors: [{ floor: 1, text: 'x' }], capturedAt: 1000 };
-  assert.equal(a(e), b(e), '同一内容换进程后批次号必须一致');
-  assert.notEqual(a(e), a({ ...e, capturedAt: 2000 }), '内容变了批次号要变');
-});
+// 批次号稳定性已由 batch-id.test.mjs 在带 crypto 的环境里覆盖
 
 test('shipped addons/batch-writer agrees on batch shape', (t) => {
   if (!need(t)) return;
