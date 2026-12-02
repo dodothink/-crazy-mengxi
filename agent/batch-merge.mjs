@@ -101,7 +101,10 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
     const {floors,fresh,edited}=mergeFloors(legacy?.floors,thread.floors);
     const revision=(legacy?.revision||0)+1;
     const seq=++manifest.seq;
+    // 协议字段由本模块管理，其余字段（board/author/views/capture 等）原样保留，
+    // 否则切换写入方会丢掉扩展采集到的元数据。
     const record={
+      ...(legacy||{}),...(thread.fields||{}),
       format:'my0511-archive-data',formatVersion:1,sourceId:manifest.sourceId,
       tid,fid:String(thread.fid||legacy?.fid||''),title:thread.title||legacy?.title||'',
       url:thread.url||legacy?.url||'',revision,writtenAt:nowISO(),
@@ -114,10 +117,12 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
     await journalAppend(manifest,{seq,gen:manifest.generation||1,at:record.writtenAt,type:'thread',
       tid,revision,mdFile:thread.mdFile||legacy?.mdFile||null,mdSha256:thread.mdSha256||legacy?.mdSha256||null,
       jsonSha256:sha(jsonText),complete:thread.complete!==false});
-    manifest.threads[tid]={revision,seq,mdFile:thread.mdFile||legacy?.mdFile||null,
-      mdSha256:thread.mdSha256||legacy?.mdSha256||null,jsonFile:`threads/${tid}.json`,jsonSha256:sha(jsonText),
+    const prevEntry=manifest.threads[tid]||{};
+    manifest.threads[tid]={...prevEntry,revision,seq,mdFile:thread.mdFile||legacy?.mdFile||prevEntry.mdFile||null,
+      mdSha256:thread.mdSha256||legacy?.mdSha256||prevEntry.mdSha256||null,jsonFile:`threads/${tid}.json`,jsonSha256:sha(jsonText),
       capturedAt:record.capturedAt,writtenAt:record.writtenAt,floorCount:floors.length,
-      maxFloor:floors.length?floors[floors.length-1].floor:0,complete:thread.complete!==false,lastFull:null,lastFailure:null};
+      maxFloor:floors.length?floors[floors.length-1].floor:0,complete:thread.complete!==false,
+      capture:thread.capture||prevEntry.capture||null,lastFailure:null};
     stats.floorsFresh+=fresh;stats.floorsEdited+=edited;stats.threads++;
     return {tid,revision,seq,fresh,edited};
   }

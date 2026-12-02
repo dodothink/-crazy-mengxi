@@ -4,6 +4,50 @@ importScripts('md.js', 'fs.js', 'archive-merge.js');
 
 const BASE = 'https://bbs.my0511.com';
 const MIN_GAP = 20000, MAX_GAP = 30000, PER_PAGE = 50; // 限频：单帖/单页之间 20~30 秒，随机浮动
+
+// 自适应间隔：连续被 503 拦时自动放慢，稳定 30 分钟后逐步恢复
+async function gapMultiplier() {
+  return Math.min(3, Math.max(1, await get('gapMult', 1)));
+}
+async function bumpGap(hit) {
+  const cur = await gapMultiplier();
+  const next = hit ? Math.min(3, cur * 1.5) : Math.max(1, cur * 0.8);
+  if (Math.abs(next - cur) > 0.01) await set('gapMult', Number(next.toFixed(2)));
+}
+async function adaptiveSleep() {
+  const mult = await gapMultiplier();
+  const gap = (MIN_GAP + Math.random() * (MAX_GAP - MIN_GAP)) * mult;
+  await sleep(gap);
+}
+
+// 采集日志：环形缓冲 800 条 + 每小时汇总（保留 7 天），用于事后找 503 规律
+const logBuffer = [];
+let logFlushedAt = 0;
+async function logCollect(entry) {
+  try {
+    const at = entry.at || Date.now();
+    logBuffer.push({ ...entry, at });
+    if (logBuffer.length >= 8 || Date.now() - logFlushedAt > 60000) {
+      const list = await get('collectLog', []);
+      list.push(...logBuffer.splice(0));
+      if (list.length > 800) list.splice(0, list.length - 800);
+      await set('collectLog', list);
+      logFlushedAt = Date.now();
+    }
+    const hour = new Date(at).toISOString().slice(0, 13);
+    const agg = await get('collectStats', {});
+    const h = agg[hour] || { ok: 0, s503: 0, challenge: 0, net: 0, other: 0 };
+    if (entry.ok) h.ok++;
+    else if (entry.status === 503) h.s503++;
+    else if (entry.challenge) h.challenge++;
+    else if (entry.net) h.net++;
+    else h.other++;
+    agg[hour] = h;
+    const keys = Object.keys(agg).sort();
+    while (keys.length > 168) delete agg[keys.shift()];
+    await set('collectStats', agg);
+  } catch (e) { /* 日志失败不影响采集 */ }
+}
 const WATCH_MINUTES = 60;
 // 论坛的 WAF 在短时间内连续请求过多页时会返回 503（每次都在跑了 20~30 页左右触发），
 // 之前遇到 503/网络错误就直接把整个任务判死、需要手动重新点采集才会继续——
@@ -30,7 +74,7 @@ let sweeping = false;  // 正在巡查板块列表
 
 const key = (tid) => 't:' + tid;
 async function get(k, d) { const o = await chrome.storage.local.get(k); return o[k] === undefined ? d : o[k]; }
-const set = (k, v) => chrome.storage.local.set({ [k]: v });
+const set = (k, v) => chrome.storage.local.get ? chrome.storage.local.set({ [k]: v }) : chrome.storage.local.set({ [k]: v });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // 采集端被验证页挡住时，尽量推一条到 Telegram（需要这个实例已与本地 Agent 配对）
@@ -175,14 +219,28 @@ async function fetchHtml(url, purpose = 'collect') {
   url = Safety.forumUrl(url);
   await Safety.assertRunnable(purpose);
   await hourlyGate();
-  const res = await fetch(url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(25000) });
+  const startedAt = Date.now();
+  let res;
+  try {
+    res = await fetch(url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(25000) });
+  } catch (e) {
+    await logCollect({ ok: false, net: true, url, ms: Date.now() - startedAt, reason: String(e.message || e).slice(0, 90) });
+    throw e;
+  }
   const html = decodeHtml(await res.arrayBuffer(), res.headers.get('content-type'));
   if (new URL(res.url || url).pathname === '/captcha' || isChallengePage(html) || /需要登录后才能浏览/.test(html)) {
     const login = /需要登录后才能浏览/.test(html);
+    await logCollect({ ok: false, challenge: true, status: res.status, url, ms: Date.now() - startedAt, reason: login ? '需要登录' : '验证页' });
+    await bumpGap(true);
     await Safety.challenge({ source: 'fetch', kind: login ? 'login' : 'captcha', url: res.url || url, stage: 'before_submit', reason: login ? '请在浏览器登录论坛' : '论坛要求人工验证' });
     throw Object.assign(new Error(login ? '等待人工登录' : '等待人工验证'), { challenge: true, needLogin: login });
   }
-  if (!res.ok) throw Object.assign(new Error('页面返回 ' + res.status), { status: res.status });
+  if (!res.ok) {
+    const retryAfter = Number(res.headers.get('retry-after') || 0) || null;
+    await logCollect({ ok: false, status: res.status, url, ms: Date.now() - startedAt, retryAfter, reason: '页面返回 ' + res.status });
+    if (res.status === 503) await bumpGap(true);
+    throw Object.assign(new Error('页面返回 ' + res.status), { status: res.status, retryAfter });
+  }
   if (/您无权进行当前操作/.test(html)) {
     // 4.4.3：把论坛给的具体原因记下来（比如「历史帖子需要登录后才能浏览」、用户组没有权限），方便判断是论坛规则还是插件问题
     const why = html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ')
@@ -193,7 +251,12 @@ async function fetchHtml(url, purpose = 'collect') {
   // 4.2.2：论坛的「提示信息」页（如老帖 t730753 返回「未定义操作，请返回」），换任何地址都一样，
   // 是帖子本身坏了/被删了，不是临时故障——直接记下论坛原话跳过，不再反复重试。
   const notice = forumNotice(html);
-  if (notice) throw Object.assign(new Error('论坛提示「' + notice + '」，这个帖子打不开，已跳过'), { permanent: true, forumNotice: true });
+  if (notice) {
+    await logCollect({ ok: false, status: res.status, url, ms: Date.now() - startedAt, reason: '论坛提示：' + String(notice).slice(0, 40) });
+    throw Object.assign(new Error('论坛提示「' + notice + '」，这个帖子打不开，已跳过'), { permanent: true, forumNotice: true });
+  }
+  await logCollect({ ok: true, status: res.status, url, ms: Date.now() - startedAt });
+  await bumpGap(false);
   return html;
 }
 
@@ -221,7 +284,7 @@ async function fetchPageWithRetry(fid, tid, page, onRetry) {
       if (e && e.permanent) throw e; // 需要登录/没权限这类，重试也没用
       if (e && e.challenge) throw e; // 被安全验证拦了，马上重试只会继续被拦，直接进冷却
       if (attempt < MAX_RETRIES) {
-        const wait = RETRY_BASE_MS * Math.pow(2, attempt);
+        const wait = Math.max(RETRY_BASE_MS * Math.pow(2, attempt), (e.retryAfter || 0) * 1000);
         if (onRetry) await onRetry(e, attempt + 1, wait);
         await sleep(wait);
       }
@@ -504,6 +567,36 @@ async function folderWrite(rec, capture) {
   return r.fileName;
 }
 
+// 阶段一：采集结果进小批次，由 Agent 合并。开关关闭时完全走原来的整库写入。
+let batchBuf = [];
+async function flushBatch() {
+  if (!batchBuf.length) return;
+  const batch = { batchId: 'b' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+    sourceId: 'edge-collector', createdAt: Date.now(), threads: batchBuf.splice(0) };
+  try {
+    await ensureOffscreen();
+    const r = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'BATCH_WRITE',
+      name: `_batches/pending/${batch.batchId}.json`, text: JSON.stringify(batch) });
+    if (!r || !r.ok) throw new Error((r && r.error) || '批次写入失败');
+  } catch (e) {
+    batchBuf.unshift(...batch.threads);           // 写失败：放回缓冲，下次再试
+    await set('lastBatchError', { at: Date.now(), error: String(e.message || e) });
+    throw e;
+  }
+}
+async function enqueueBatch(rec, capture, fileName) {
+  const t = rec.thread || {};
+  batchBuf.push({ tid: String(t.tid), fid: String(t.fid || ''), title: t.title || '', url: t.url || '',
+    floors: rec.floors || [], mdFile: fileName || null, mdSha256: t.mdSha256 || null,
+    capturedAt: t.capturedAt || null, complete: !(capture && capture.complete === false),
+    capture: capture || null,
+    fields: { board: t.board, category: t.category, author: t.author, authorKnown: t.authorKnown,
+      createdAt: t.createdAt, createdAtPrecision: t.createdAtPrecision, timezone: t.timezone,
+      lastFloorAt: t.lastFloorAt, views: t.views, replies: t.replies, editedFloors: t.editedFloors,
+      hiddenFloors: t.hiddenFloors, foldedFloors: t.foldedFloors } });
+  if (batchBuf.length >= 20) await flushBatch();
+}
+
 async function autoExport(rec, capture) {
   let fileName;
   let useFolder = await get('useFolder', false);
@@ -513,6 +606,7 @@ async function autoExport(rec, capture) {
       fileName = await folderWrite(rec, capture);
       await set('folderAuthNeeded', false);
       await chrome.storage.local.remove('lastExportError');
+      if (await get('batchMode', false)) await enqueueBatch(rec, capture, fileName);
     } catch (e) {
       if (e.needPermission) {
         await set('folderAuthNeeded', true);
@@ -735,7 +829,7 @@ async function runJob() {
         await Safety.update('job', j => j?.id === cur.id && j.state === 'running' ? cur : j, null);
         await setBadge();
         if (await sweepDue()) break; // 巡查到点：先让巡查跑，剩下的队列巡查完接着采
-        if (await nextFromQueue()) { await sleep(MIN_GAP); continue; }
+        if (await nextFromQueue()) { await adaptiveSleep(); continue; }
         break;
       }
       let r;
@@ -774,7 +868,7 @@ async function runJob() {
               await Safety.update('job', j => j?.id === cur.id && j.state === 'running' ? cur : j, null);
               await setBadge();
               if (await sweepDue()) break; // 巡查到点：先让巡查跑，剩下的队列巡查完接着采
-        if (await nextFromQueue()) { await sleep(MIN_GAP); continue; }
+        if (await nextFromQueue()) { await adaptiveSleep(); continue; }
               break;
             }
             // 连续两次都提示要登录，这次真信了——停下来，冷却结束后会自动再试一次
@@ -792,7 +886,7 @@ async function runJob() {
           await Safety.update('job', j => j?.id === cur.id && j.state === 'running' ? cur : j, null);
           await setBadge();
           if (await sweepDue()) break; // 巡查到点：先让巡查跑，剩下的队列巡查完接着采
-        if (await nextFromQueue()) { await sleep(MIN_GAP); continue; }
+        if (await nextFromQueue()) { await adaptiveSleep(); continue; }
           break;
         }
         // 4.2.2：同一个帖子连续失败 3 次（每次间隔 5 分钟冷却）就记下原因跳过，
@@ -809,7 +903,7 @@ async function runJob() {
           await Safety.update('job', j => j?.id === cur.id && j.state === 'running' ? cur : j, null);
           await setBadge();
           if (await sweepDue()) break;
-          if (await nextFromQueue()) { await sleep(MIN_GAP); continue; }
+          if (await nextFromQueue()) { await adaptiveSleep(); continue; }
           break;
         }
         cur.state = 'error';
@@ -829,7 +923,7 @@ async function runJob() {
         fresh.error = ''; fresh.page += 1; return fresh;
       }, null);
       if (!accepted) break;
-      if (fresh.page <= fresh.lastPage) await sleep(MIN_GAP + Math.random() * (MAX_GAP - MIN_GAP));
+      if (fresh.page <= fresh.lastPage) await adaptiveSleep();
     }
   } finally { running = false; await setBadge(); maybeAutoRebuild().catch(() => {}); }
 }
@@ -895,7 +989,7 @@ async function sweepBoard(manual) {
         fetchError = String(e.message || e);
         break;
       }
-      if (p < pages) await sleep(MIN_GAP + Math.random() * (MAX_GAP - MIN_GAP));
+      if (p < pages) await adaptiveSleep();
     }
 
     try { await Alerts.onBoardRows([...rows.values()]); } catch (e) { /* 忽略 */ }
@@ -965,7 +1059,7 @@ async function ensureAlarm(name, period) {
   const a = await chrome.alarms.get(name);
   if (!a || a.periodInMinutes !== period) chrome.alarms.create(name, { periodInMinutes: period });
 }
-ensureAlarm('tick', 1); ensureAlarm('watch', WATCH_MINUTES); ensureAlarm('sweep', SWEEP_MINUTES);
+ensureAlarm('tick', 1); ensureAlarm('watch', WATCH_MINUTES); ensureAlarm('sweep', SWEEP_MINUTES); ensureAlarm('retry', 5); ensureAlarm('logexport', 360);
 
 // 巡查到点了没有（只看开关和上次巡查时间，不依赖闹钟准不准）
 // 4.2.5：巡查间隔可设置成一个范围，每次在范围里随机取，不再是固定 15 分钟。默认 10～20 分钟。
@@ -1033,6 +1127,44 @@ async function wdNotify(id, title, message) {
   try { await chrome.notifications.create('wd:' + id, { type: 'basic', iconUrl: 'icons/icon128.png', title, message, priority: 2 }); } catch (e) { /* 通知被系统关了也不影响采集 */ }
 }
 let wdBusy = false;
+// 日志落盘：每 6 小时把采集日志写成 JSON 落到「下载/My0511存档/_logs/」，方便事后分析
+async function exportCollectLog() {
+  try {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      gapMult: await get('gapMult', 1),
+      stats: await get('collectStats', {}),
+      log: await get('collectLog', [])
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const d = new Date();
+    const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}-${String(d.getHours()).padStart(2, '0')}`;
+    await chrome.downloads.download({ url, filename: `My0511存档/_logs/collect-log-${stamp}.json`, saveAs: false });
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (e) { /* 导出失败不影响采集 */ }
+}
+
+// 自愈：每 5 分钟兜底一次。用户没手动停、没有待人工验证、当前空闲，就把能干的活重新拉起来。
+// 这一层专门解决「一次 503 之后没人管，停十几小时」的问题。
+async function selfHeal() {
+  try {
+    if (await isHalted()) return;                 // 用户点了「停止采集」，不碰
+    if (running || sweeping) return;              // 正在跑，不打扰
+    const ch = await get('humanChallenge', null);
+    if (ch) return;                               // 验证类暂停交给看门狗按阶梯探
+    const job = await get('job', null);
+    if (job && job.state === 'error' && Date.now() - (job.errorAt || 0) < ERROR_COOLDOWN_MS) return;
+    const queue = await get('queue', []);
+    if (job && ['running', 'error'].includes(job.state)) { runJob().catch(() => {}); return; }
+    if (queue.length) { runJob().catch(() => {}); return; }
+    if (await sweepDue()) { sweepBoard(false).catch(() => {}); return; }
+    // 队列空、巡查没到点，但很久没成功写入：提前巡查一次，别干等
+    const lastOk = Math.max(await get('lastCaptureAt', 0), await get('lastSweepOkAt', 0));
+    if (await get('sweepEnabled', false) && Date.now() - lastOk > 30 * 60000) sweepBoard(false).catch(() => {});
+  } catch (e) { /* 自愈失败不影响主流程 */ }
+}
+
 async function watchdogTick() {
   if (wdBusy) return; wdBusy = true;
   try {
@@ -1061,7 +1193,7 @@ async function watchdogTick() {
           runJob().catch(() => {});
         } catch (e) {
           st.attempts = (st.attempts || 0) + 1;
-          st.nextProbe = now + Math.min(60, 15 * 2 ** st.attempts) * 60000; // 15、30、60 分钟，之后固定 60 分钟
+          st.nextProbe = now + Math.min(60, 5 * 2 ** st.attempts) * 60000; // 5、10、20、40、60 分钟，之后固定 60 分钟
           st.lastProbeError = String(e.message || e).slice(0, 200);
         }
       }
@@ -1100,12 +1232,14 @@ chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === 'watch') checkWatched();
   else if (a.name === 'sweep') sweepDue().then(d => d && !running && !sweeping && sweepBoard(false));
   else if (a.name === 'tick') onTick().catch(e => Safety.event('collect_error', { error: e.message }));
+  else if (a.name === 'retry') selfHeal();
+  else if (a.name === 'logexport') exportCollectLog();
 });
 chrome.runtime.onStartup.addListener(() => { checkFolderAuth().catch(() => {}); runJob(); sweepBoard(false); }); // sweepBoard 自己会检查开关，默认不跑
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.target === 'offscreen' || !Safety.ownPage(sender)) return;
-  const allowed = ['START','STOP','SKIP_JOB','BACKUP_EXPORT','BACKUP_IMPORT','DATA_STATUS','DATA_REBUILD','ENQUEUE','HALT_ALL','HALT_COLLECT','HALT_POST','RESUME_ALL','RESUME_COLLECT','RETRY_COLLECT','RESUME_POST','STATUS','LIST','GET','MARK_EXPORTED','WATCH','CHECK_NOW','SCAN','SET','SWEEP_NOW','GET_SWEEP','FLUSH_EXPORTS','ALERTS_LIST','ALERTS_READ','ALERTS_CLEAR','GET_SETTINGS','IMAGES','FIND_UID'];
+  const allowed = ['START','STOP','SKIP_JOB','BACKUP_EXPORT','BACKUP_IMPORT','DATA_STATUS','DATA_REBUILD','ENQUEUE','HALT_ALL','HALT_COLLECT','HALT_POST','RESUME_ALL','RESUME_COLLECT','RETRY_COLLECT','STORAGE_INFO','PRUNE_HISTORY','RESUME_POST','STATUS','LIST','GET','MARK_EXPORTED','WATCH','CHECK_NOW','SCAN','SET','SWEEP_NOW','GET_SWEEP','FLUSH_EXPORTS','ALERTS_LIST','ALERTS_READ','ALERTS_CLEAR','GET_SETTINGS','IMAGES','FIND_UID'];
   if (!allowed.includes(msg.type)) return;
   Safety.serial('collect-command', async () => {
     await Safety.ready;
@@ -1193,6 +1327,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await set('haltCollect', true);
       await setBadge();
       sendResponse({ ok: true, queued: (await get('queue', [])).length });
+    } else if (msg.type === 'STORAGE_INFO') {
+      // 内存/存储体检：本地存储体积、帖子数、楼层总数
+      const bytes = await chrome.storage.local.getBytesInUse(null);
+      const all = await chrome.storage.local.get(null);
+      let threads = 0, floors = 0, history = 0;
+      for (const k of Object.keys(all)) {
+        if (!k.startsWith('t:') || !all[k]) continue;
+        threads++;
+        const f = all[k].floors || [];
+        floors += f.length;
+        for (const x of f) if (Array.isArray(x.history)) history += x.history.length;
+      }
+      sendResponse({ ok: true, bytes, threads, floors, history });
+    } else if (msg.type === 'PRUNE_HISTORY') {
+      // 只保留每层楼最近 5 个历史版本（楼层被反复编辑才会堆积）
+      const all = await chrome.storage.local.get(null);
+      let trimmed = 0;
+      for (const k of Object.keys(all)) {
+        const r = all[k];
+        if (!k.startsWith('t:') || !r || !Array.isArray(r.floors)) continue;
+        let touched = false;
+        for (const f of r.floors) {
+          if (Array.isArray(f.history) && f.history.length > 5) { trimmed += f.history.length - 5; f.history = f.history.slice(-5); touched = true; }
+        }
+        if (touched) await set(k, r);
+      }
+      sendResponse({ ok: true, trimmed });
     } else if (msg.type === 'STATUS') {
       // 4.2.2：队列很长时（1500+）每 1.5 秒把整个队列传给面板会很卡，只传数量和前 20 条
       const fullQueue = await get('queue', []);

@@ -27,6 +27,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const f = await self.ArchiveFolder.folder(false);
     if (!f.ok) return f;
     if (msg.type === 'ARCHIVE_WRITE') return self.ArchiveFolder.writeMerged(f.dir, msg);
+    if (msg.type === 'BATCH_WRITE') {
+      // 只允许写到 _batches/ 下，且只写到 pending 目录
+      if (!/^_batches\/pending\/[A-Za-z0-9-]+\.json$/.test(String(msg.name || ''))) return { ok: false, error: '批次路径无效' };
+      const parts = msg.name.split('/');
+      const base = await f.dir.getDirectoryHandle('_batches', { create: true });
+      const pend = await base.getDirectoryHandle(parts[1], { create: true });
+      const fh = await pend.getFileHandle(parts[2], { create: true });
+      const w = await fh.createWritable();
+      try { await w.write(new Blob([msg.text], { type: 'application/json' })); await w.close(); } catch (e) { try { await w.abort(); } catch (x) {} throw e; }
+      return { ok: true, name: msg.name };
+    }
     if (msg.type === 'ARCHIVE_DATA_FAIL') return { ok: true, ...(await self.ArchiveData.recordFailure(f.dir, msg)) };
     if (msg.type === 'ARCHIVE_DATA_REBUILD') return { ok: true, ...(await self.ArchiveData.rebuildBatch(f.dir, msg)) };
     if (msg.type === 'ARCHIVE_DATA_STATUS') return self.ArchiveData.status(f.dir);

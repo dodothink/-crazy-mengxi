@@ -4,6 +4,7 @@ import {searchArchives} from './archive-search.mjs';
 import {archiveWatch} from './archive-watch.mjs';
 import {aiSettings,completionRequest,checkQuota,completionText,providers} from './ai-config.mjs';
 import {fmtBJ} from './timefmt.mjs';
+import {createMerger} from './batch-merge.mjs';
 import {telegramControl,remotePermit} from './telegram-control.mjs';
 import {trackingPrompt} from './tracking-prompt.mjs';
 import {attackWatch} from './attack-watch.mjs';
@@ -21,7 +22,8 @@ import { fileURLToPath } from 'node:url';
 import { Store,token,hash,equal,draft,approve,authorizeTelegram } from './core.mjs';
 const root=join(process.env.MY0511_RUNTIME || fileURLToPath(new URL('./runtime/',import.meta.url)), '/');
 const bootConfig=existsSync(root+'config.json')?JSON.parse(readFileSync(root+'config.json','utf8')):{};
-protectArchives([process.env.MY0511_ARCHIVES || bootConfig.archiveDirectory || join(homedir(),'Downloads','My0511存档')]);assertRuntime(root);mkdirSync(root,{recursive:true,mode:0o700});chmodSync(root,0o700);
+const archiveDirectory=process.env.MY0511_ARCHIVES || bootConfig.archiveDirectory || join(homedir(),'Downloads','My0511存档');
+protectArchives([archiveDirectory]);assertRuntime(root);mkdirSync(root,{recursive:true,mode:0o700});chmodSync(root,0o700);
 if(existsSync(root+'migration-lock.json'))throw new Error('本机服务已迁移并锁定，请在目标 Mac mini 上运行。');
 const secret=name=>{try{return readFileSync(root+name,'utf8').trim();}catch{return '';}};
 const store=new Store(root+'agent.sqlite');chmodSync(root+'agent.sqlite',0o600);
@@ -234,11 +236,16 @@ server.listen(port,'127.0.0.1',()=>console.log('My0511 本地服务已启动：1
 const timer=setInterval(tick,3000);tick();
 const checkArchives=()=>archives.sync().catch(()=>{});
 const archiveTimer=setInterval(checkArchives,60000);checkArchives();
+// 阶段一：批次消费入口。只有显式开启 MY0511_BATCH=1 才接管，默认不影响线上写入。
+const batchMerger=createMerger(archiveDirectory,{sourceId:'agent-batch'});
+const batchOn=process.env.MY0511_BATCH==='1';
+const batchTimer=setInterval(()=>{if(batchOn)batchMerger.drain().catch(()=>{});},15000);
+if(batchOn)batchMerger.drain().catch(()=>{});
 const attackMonitor=attackWatch({store,archives,notify,ai:async(context,prompt)=>(await generate({context,prompt,summary:true})).text});
 const attackTimer=setInterval(()=>attackMonitor.tick(),30000);attackMonitor.tick();
 const digestTimer=setInterval(()=>digestService.tick(),30000);digestService.tick();
 const serviceTimer=setInterval(()=>service.tick(),30000);service.tick();
-for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>{clearInterval(timer);clearInterval(archiveTimer);clearInterval(serviceTimer);clearInterval(attackTimer);clearInterval(digestTimer);server.close(()=>{store.close();process.exit(0);});});
+for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>{clearInterval(timer);clearInterval(archiveTimer);clearInterval(batchTimer);clearInterval(serviceTimer);clearInterval(attackTimer);clearInterval(digestTimer);server.close(()=>{store.close();process.exit(0);});});
 
 async function deliver(payload){
  if(!payload.document)return telegram('sendMessage',payload);

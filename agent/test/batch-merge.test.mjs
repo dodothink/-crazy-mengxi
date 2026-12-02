@@ -106,3 +106,21 @@ test('existing archive keeps its revision and history',async()=>{
     assert.ok(manifest.seq>41,'序号要大于旧清单');
   }finally{rmSync(dir,{recursive:true,force:true});}
 });
+
+test('metadata from the collector is preserved (board/author/views/capture)',async()=>{
+  const dir=fresh();
+  try{
+    const m=createMerger(dir,{sourceId:'src-1'});
+    await m.applyBatch(batch('b1',[{tid:'7',fid:'152',title:'帖7',url:'u',floors:[{floor:1,text:'一'}],
+      capture:{complete:true},fields:{board:'茶座',author:'老王',views:1234,replies:0,createdAt:'2003-07-14 11:55'}}]));
+    const rec=JSON.parse(readFileSync(join(dir,'_data','threads','7.json'),'utf8'));
+    assert.equal(rec.board,'茶座');assert.equal(rec.author,'老王');assert.equal(rec.views,1234);
+    const manifest=await m._loadManifest();
+    assert.deepEqual(manifest.threads['7'].capture,{complete:true},'清单条目要保留 capture');
+    // 二次合并不能把这些字段抹掉
+    await m.applyBatch(batch('b2',[{tid:'7',fid:'152',title:'帖7',url:'u',floors:[{floor:2,text:'二'}]}]));
+    const rec2=JSON.parse(readFileSync(join(dir,'_data','threads','7.json'),'utf8'));
+    assert.equal(rec2.board,'茶座','后续批次缺字段时必须沿用旧值');
+    assert.equal(rec2.views,1234);
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
