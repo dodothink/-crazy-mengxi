@@ -10,6 +10,7 @@ import {existsSync} from 'node:fs';
 // 优先用已经装配好的 dist/extension（test-all 里就是它）；没有就现场装配一次。
 let dist, tmpDist = null;
 test.before(async () => {
+  if (process.env.MENGXI_DIST) { dist = join(process.env.MENGXI_DIST, 'extension'); return; }
   // 先现场装配，避免测到过期的 dist；没有装配脚本时（test-all 的临时目录）用现成产物
   try {
     const { assemble } = await import('../scripts/assemble.mjs');

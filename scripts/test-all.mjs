@@ -28,13 +28,17 @@ try{
 
   // 2. 带上两套测试
   for(const d of ['test','test-addons'])cpSync(join(root,d),join(stage,d),{recursive:true});
+  cpSync(join(root,'agent'),join(stage,'agent'),{recursive:true,filter:(src)=>!src.includes('/runtime')});
   writeFileSync(join(stage,'.assembled-from'),`base extension/ + patches/ @ ${new Date().toISOString()}\n`);
 
   const upstream=readdirSync(join(stage,'test')).filter(f=>f.endsWith('.test.mjs')).map(f=>join('test',f));
   const downstream=readdirSync(join(stage,'test-addons')).filter(f=>f.endsWith('.test.mjs')).map(f=>join('test-addons',f));
 
+  process.env.MENGXI_DIST=stage;   // 让装配产物测试跑真正的 dist
+  const agentTests=readdirSync(join(stage,'agent','test')).filter(f=>f.endsWith('.test.mjs')).map(f=>join('agent','test',f));
   run(upstream,'上游');
   run(downstream,'下游扩展');
+  run(agentTests,'Agent');
 
   console.log(ok?'\n全部通过':'\n有失败用例');
   process.exit(ok?0:1);

@@ -21,7 +21,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // 4.0：后台自动写存档。offscreen 是页面环境，能用已授权的文件夹句柄；没授权时不弹窗，只回报。
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (!msg || msg.target !== 'offscreen' || !['ARCHIVE_WRITE', 'ARCHIVE_INDEX', 'ARCHIVE_KNOWN', 'ARCHIVE_BINARY', 'ARCHIVE_STATUS', 'ARCHIVE_DATA_FAIL', 'ARCHIVE_DATA_REBUILD', 'ARCHIVE_DATA_STATUS'].includes(msg.type)) return;
+  if (!msg || msg.target !== 'offscreen' || !['BATCH_WRITE', 'BATCH_STATS', 'ARCHIVE_WRITE', 'ARCHIVE_INDEX', 'ARCHIVE_KNOWN', 'ARCHIVE_BINARY', 'ARCHIVE_STATUS', 'ARCHIVE_DATA_FAIL', 'ARCHIVE_DATA_REBUILD', 'ARCHIVE_DATA_STATUS'].includes(msg.type)) return;
   (async () => {
     if (msg.type === 'ARCHIVE_STATUS') { const s = await self.FS.handleState(); return { ok: true, has: !!s.has, name: s.name || null, perm: s.perm || null }; }
     const f = await self.ArchiveFolder.folder(false);

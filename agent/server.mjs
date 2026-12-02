@@ -261,13 +261,13 @@ let shuttingDown=false;
 async function shutdown(sig){
   if(shuttingDown)return; shuttingDown=true;
   batchOn=false;
-  clearInterval(batchTimer);
+  for(const t of [timer,archiveTimer,batchTimer,serviceTimer,attackTimer,digestTimer])clearInterval(t);
   try{ if(inflight)await inflight; }catch(e){}
   try{ if(lease)await lease.release(); }catch(e){}
   console.log(`[batch] ${sig}：已等在途 drain 结束并释放写租约`);
   process.exit(0);
 }
-for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>{clearInterval(timer);clearInterval(archiveTimer);clearInterval(batchTimer);clearInterval(serviceTimer);clearInterval(attackTimer);clearInterval(digestTimer);server.close(()=>{store.close();process.exit(0);});});
+for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>{shutdown(sig);});
 
 async function deliver(payload){
  if(!payload.document)return telegram('sendMessage',payload);
