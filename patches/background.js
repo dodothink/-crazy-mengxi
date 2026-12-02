@@ -1280,7 +1280,7 @@ async function watchdogTick() {
           runJob().catch(() => {});
         } catch (e) {
           st.attempts = (st.attempts || 0) + 1;
-          st.nextProbe = now + Math.min(60, 5 * 2 ** st.attempts) * 60000; // 5、10、20、40、60 分钟，之后固定 60 分钟
+          st.nextProbe = now + Math.min(60, 15 * 2 ** st.attempts) * 60000; // 失败后 30、60 分钟，之后封顶 60
           st.lastProbeError = String(e.message || e).slice(0, 200);
         }
       }
