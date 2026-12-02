@@ -27,6 +27,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const f = await self.ArchiveFolder.folder(false);
     if (!f.ok) return f;
     if (msg.type === 'ARCHIVE_WRITE') return self.ArchiveFolder.writeMerged(f.dir, msg);
+    if (msg.type === 'BATCH_STATS') {
+      try {
+        const base = await f.dir.getDirectoryHandle('_batches', { create: false });
+        const pend = await base.getDirectoryHandle('pending', { create: false });
+        let n = 0, last = null;
+        for await (const [, h] of pend.entries()) {
+          n++;
+          const file = await h.getFile();
+          if (!last || file.lastModified > last.lastModified) last = { name: h.name, lastModified: file.lastModified };
+        }
+        let agentReady = false;
+        try {
+          const hb = await base.getFileHandle('agent.ready', { create: false });
+          const meta = await hb.getFile();
+          agentReady = Date.now() - meta.lastModified < 60000;   // 60 秒内有心跳
+        } catch (e) { agentReady = false; }
+        return { ok: true, pending: n, last, agentReady };
+      } catch (e) { return { ok: true, pending: 0, last: null }; }
+    }
     if (msg.type === 'BATCH_WRITE') {
       // 只允许写到 _batches/ 下，且只写到 pending 目录
       if (!/^_batches\/pending\/[A-Za-z0-9-]+\.json$/.test(String(msg.name || ''))) return { ok: false, error: '批次路径无效' };

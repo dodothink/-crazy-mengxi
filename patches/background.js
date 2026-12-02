@@ -578,6 +578,7 @@ async function flushBatch() {
     const r = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'BATCH_WRITE',
       name: `_batches/pending/${batch.batchId}.json`, text: JSON.stringify(batch) });
     if (!r || !r.ok) throw new Error((r && r.error) || '批次写入失败');
+    await set('lastBatch', { id: batch.batchId, at: Date.now(), threads: batch.threads.length });
   } catch (e) {
     batchBuf.unshift(...batch.threads);           // 写失败：放回缓冲，下次再试
     await set('lastBatchError', { at: Date.now(), error: String(e.message || e) });
@@ -1239,6 +1240,25 @@ chrome.runtime.onStartup.addListener(() => { checkFolderAuth().catch(() => {}); 
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.target === 'offscreen' || !Safety.ownPage(sender)) return;
+  // 归档写入模式：状态查询、开关、排空。都不采集也不发帖，只是本地开关。
+  if (msg.type === 'BATCH_STATE' || msg.type === 'BATCH_MODE_SET' || msg.type === 'BATCH_FLUSH') {
+    (async () => {
+      try {
+        if (msg.type === 'BATCH_MODE_SET') await set('batchMode', !!msg.value);
+        if (msg.type === 'BATCH_FLUSH') { try { await flushBatch(); } catch (e) { /* 保持在缓冲里 */ } }
+        let pending = 0, agentReady = false;
+        try {
+          await ensureOffscreen();
+          const st = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'BATCH_STATS' });
+          if (st && st.ok) { pending = st.pending || 0; agentReady = !!st.agentReady; }
+        } catch (e) { /* 文件夹未授权时读不到，按 0 显示 */ }
+        sendResponse({ batchMode: await get('batchMode', false), buffered: batchBuf.length,
+          pending, lastBatch: await get('lastBatch', null), lastError: await get('lastBatchError', null),
+          agentReady });
+      } catch (e) { sendResponse({ error: String(e.message || e) }); }
+    })();
+    return true;
+  }
   const allowed = ['START','STOP','SKIP_JOB','BACKUP_EXPORT','BACKUP_IMPORT','DATA_STATUS','DATA_REBUILD','ENQUEUE','HALT_ALL','HALT_COLLECT','HALT_POST','RESUME_ALL','RESUME_COLLECT','RETRY_COLLECT','STORAGE_INFO','PRUNE_HISTORY','RESUME_POST','STATUS','LIST','GET','MARK_EXPORTED','WATCH','CHECK_NOW','SCAN','SET','SWEEP_NOW','GET_SWEEP','FLUSH_EXPORTS','ALERTS_LIST','ALERTS_READ','ALERTS_CLEAR','GET_SETTINGS','IMAGES','FIND_UID'];
   if (!allowed.includes(msg.type)) return;
   Safety.serial('collect-command', async () => {
@@ -1320,6 +1340,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       runJob().catch(e => Safety.event('collect_error', { error: e.message }));
       sendResponse({ ok: true, title: job.title || job.tid });
     } else if (msg.type === 'STOP') {
+      if (await get('batchMode', false)) { try { await flushBatch(); } catch (e) { /* 留缓冲 */ } }
       const job = await get('job', null);
       if (job) await Safety.update('job', current => current ? {...current,state:'stopped'} : current, null);
       // 4.2.2：以前这里会顺手把整个待采集队列清空（曾一次丢掉 1558 个帖子）。

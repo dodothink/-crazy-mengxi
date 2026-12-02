@@ -182,12 +182,18 @@ export function createMerger(archiveRoot,{sourceId,logger=()=>{}}={}){
         results.push({batchId:m.id,error:String(e.message||e)}); // 失败留在 pending，下次重试
       }
     }
+    await heartbeat();
     return {processed:results.filter(r=>!r.error).length,results};
+  }
+
+  // 心跳：扩展靠它判断 Agent 是否在消费（60 秒内有更新即视为就绪）
+  async function heartbeat(){
+    try{ await ensureDir(stateDir); await writeAtomic(join(stateDir,'agent.ready'),JSON.stringify({at:nowISO(),pid:process.pid})); }catch(e){}
   }
 
   async function backlog(){
     try{return (await readdir(pendingDir)).filter(n=>n.endsWith('.json')).length;}catch(e){return 0;}
   }
 
-  return {applyBatch,drain,backlog,stats:()=>({...stats}),_loadManifest:loadManifest,_paths:{dataDir,pendingDir,doneDir,statePath,manifestPath}};
+  return {applyBatch,drain,backlog,heartbeat,stats:()=>({...stats}),_loadManifest:loadManifest,_paths:{dataDir,pendingDir,doneDir,statePath,manifestPath}};
 }
